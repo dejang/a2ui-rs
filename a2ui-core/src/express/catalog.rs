@@ -46,13 +46,9 @@ impl ComponentDef {
     }
 
     fn from_schema(catalog_id: &str, name: &str, schema: &Value) -> Self {
-        let mut required: BTreeSet<String> = BTreeSet::new();
-        let mut properties = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        collect_properties(schema, &mut properties, &mut required, &mut seen);
-        for property in &mut properties {
-            property.required = required.contains(&property.name);
-        }
+        let mut collector = ComponentPropertyCollector::default();
+        collector.collect(schema);
+        let (properties, required) = collector.into_parts();
 
         Self {
             name: name.to_string(),
@@ -425,40 +421,51 @@ fn has_checkable(schema: &Value) -> bool {
         .is_some_and(|branches| branches.iter().any(has_checkable))
 }
 
-fn collect_properties(
-    schema: &Value,
-    properties: &mut Vec<PropertyDef>,
-    required: &mut BTreeSet<String>,
-    seen: &mut std::collections::HashSet<String>,
-) {
-    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
-        for branch in branches {
-            collect_properties(branch, properties, required, seen);
+#[derive(Default)]
+struct ComponentPropertyCollector {
+    properties: Vec<PropertyDef>,
+    required: BTreeSet<String>,
+    seen: std::collections::HashSet<String>,
+}
+
+impl ComponentPropertyCollector {
+    fn collect(&mut self, schema: &Value) {
+        if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+            for branch in branches {
+                self.collect(branch);
+            }
+        }
+        if let Some(items) = schema.get("required").and_then(Value::as_array) {
+            for item in items.iter().filter_map(Value::as_str) {
+                self.required.insert(item.to_string());
+            }
+        }
+        if let Some(map) = schema.get("properties").and_then(Value::as_object) {
+            for (property_name, property_schema) in map {
+                if property_name == "component"
+                    || property_name == "id"
+                    || property_name.starts_with('@')
+                {
+                    continue;
+                }
+                if !self.seen.insert(property_name.clone()) {
+                    continue;
+                }
+                self.properties.push(PropertyDef {
+                    name: property_name.clone(),
+                    kind: property_kind(property_schema),
+                    required: false,
+                    schema: property_schema.clone(),
+                });
+            }
         }
     }
-    if let Some(items) = schema.get("required").and_then(Value::as_array) {
-        for item in items.iter().filter_map(Value::as_str) {
-            required.insert(item.to_string());
+
+    fn into_parts(mut self) -> (Vec<PropertyDef>, BTreeSet<String>) {
+        for property in &mut self.properties {
+            property.required = self.required.contains(&property.name);
         }
-    }
-    if let Some(map) = schema.get("properties").and_then(Value::as_object) {
-        for (property_name, property_schema) in map {
-            if property_name == "component"
-                || property_name == "id"
-                || property_name.starts_with('@')
-            {
-                continue;
-            }
-            if !seen.insert(property_name.clone()) {
-                continue;
-            }
-            properties.push(PropertyDef {
-                name: property_name.clone(),
-                kind: property_kind(property_schema),
-                required: false,
-                schema: property_schema.clone(),
-            });
-        }
+        (self.properties, self.required)
     }
 }
 

@@ -16,7 +16,7 @@ pub mod response;
 
 pub use ast::{Arg, CallExpr, Expr, ExprKind, Program, Stmt};
 pub use catalog::{CatalogSet, CatalogView, ComponentDef, FunctionDef, PropertyKind};
-pub use compile::{compile, CompileOptions, CompiledBlock, MacroErrorPolicy};
+pub use compile::{CompileOptions, CompiledBlock, MacroErrorPolicy};
 pub use decompile::decompile;
 pub use error::{ExpressError, ExpressErrorKind, RefinementHint};
 pub use macros::{
@@ -27,7 +27,7 @@ pub use parser::parse;
 pub use prompt::{build_express_prompt, build_express_prompt_from_json};
 pub use response::{
     parse_response, unwrap_response, wrap_response, ExpressStream, ParsedResponse, Part,
-    StreamEvent,
+    SentinelTags, StreamEvent,
 };
 
 /// Parse and compile one Express block in a single call.
@@ -38,5 +38,5 @@ pub fn compile_str(
     options: &CompileOptions,
 ) -> Result<CompiledBlock, ExpressError> {
     let program = parse(source)?;
-    compile(&program, catalogs, macros, options)
+    options.compile(&program, catalogs, macros)
 }
