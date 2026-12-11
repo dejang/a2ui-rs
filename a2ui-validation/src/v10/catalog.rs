@@ -88,6 +88,11 @@ impl<'a> CatalogValidator<'a> {
     }
 }
 
+pub(super) fn encode_ref_segment(name: &str) -> String {
+    let pointer = name.replace('~', "~0").replace('/', "~1");
+    utf8_percent_encode(&pointer, NON_ALPHANUMERIC).to_string()
+}
+
 fn build_ref_union(object: &serde_json::Map<String, Value>, section: &str) -> Value {
     let refs: Vec<Value> = object
         .get(section)
@@ -96,8 +101,7 @@ fn build_ref_union(object: &serde_json::Map<String, Value>, section: &str) -> Va
             entries
                 .keys()
                 .map(|name| {
-                    let pointer = name.replace('~', "~0").replace('/', "~1");
-                    let encoded = utf8_percent_encode(&pointer, NON_ALPHANUMERIC);
+                    let encoded = encode_ref_segment(name);
                     json!({"$ref": format!("#/{section}/{encoded}")})
                 })
                 .collect()
