@@ -28,21 +28,6 @@ impl std::fmt::Display for PromptContext {
     }
 }
 
-/// Build a prompt context for a v0.9-family catalog, defaulting to protocol version v0.9.1.
-///
-/// Generates a `PromptContext` containing the protocol description, catalog schema,
-/// and example messages that can be injected into an LLM system prompt.
-///
-/// # Arguments
-/// * `catalog` — The catalog to build the prompt context for.
-/// * `catalog_schema` — The raw JSON Schema of the catalog (for inclusion in prompt).
-pub fn build_prompt_context_v09(
-    catalog: &Catalog,
-    catalog_schema: &serde_json::Value,
-) -> PromptContext {
-    build_prompt_context_v09_with_version(catalog, catalog_schema, SpecVersion::V0_9_1)
-}
-
 /// Build a prompt context for a v0.9-family catalog with an explicit protocol version.
 ///
 /// # Arguments
@@ -198,7 +183,7 @@ mod tests {
         };
         let schema = json!({"type": "object"});
 
-        let ctx = build_prompt_context_v09(&catalog, &schema);
+        let ctx = build_prompt_context_v09_with_version(&catalog, &schema, SpecVersion::V0_9_1);
         assert_eq!(ctx.spec_version, SpecVersion::V0_9_1);
         assert!(ctx.protocol_description.contains("v0.9.1"));
         assert!(ctx
@@ -233,7 +218,7 @@ mod tests {
             theme: None,
         };
         let schema = json!({"type": "object"});
-        let ctx = build_prompt_context_v09(&catalog, &schema);
+        let ctx = build_prompt_context_v09_with_version(&catalog, &schema, SpecVersion::V0_9_1);
         let display = format!("{}", ctx);
         assert!(display.contains("Catalog Schema"));
         assert!(display.contains("Examples"));

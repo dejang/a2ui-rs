@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::catalog::{format_signature, SignatureParam};
 use super::error::ExpressError;
 
 /// A scalar parameter type a macro accepts.
@@ -71,6 +72,36 @@ impl MacroParam {
     pub fn with_default(mut self, value: Value) -> Self {
         self.default = Some(value);
         self
+    }
+
+    pub(crate) fn validate_value(&self, value: &Value) -> Result<(), String> {
+        if value.is_object() && (value.get("@path").is_some() || value.get("@call").is_some()) {
+            return Ok(());
+        }
+        let ok = match self.ty {
+            MacroParamType::String => value.is_string(),
+            MacroParamType::Number => value.is_number(),
+            MacroParamType::Boolean => value.is_boolean(),
+            MacroParamType::Any => true,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "macro argument {:?} expects {:?}",
+                self.name, self.ty
+            ))
+        }
+    }
+}
+
+impl SignatureParam for MacroParam {
+    fn param_name(&self) -> &str {
+        &self.name
+    }
+
+    fn is_required(&self) -> bool {
+        self.required
     }
 }
 
@@ -178,20 +209,8 @@ impl MacroDef {
         self
     }
 
-    /// The positional signature shown to the model, e.g. `FlightCard(flight, route, status)`.
     pub fn signature(&self) -> String {
-        let names: Vec<String> = self
-            .params
-            .iter()
-            .map(|param| {
-                if param.required {
-                    param.name.clone()
-                } else {
-                    format!("{}?", param.name)
-                }
-            })
-            .collect();
-        format!("{}({})", self.name, names.join(", "))
+        format_signature(&self.name, &self.params)
     }
 }
 

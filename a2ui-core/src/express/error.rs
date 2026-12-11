@@ -46,7 +46,19 @@ impl ExpressError {
 
     pub fn at(mut self, source: &str, span: (usize, usize)) -> Self {
         self.span = Some(span);
-        let (line, column) = line_column(source, span.0);
+        let mut line = 1;
+        let mut column = 1;
+        for (index, character) in source.char_indices() {
+            if index >= span.0 {
+                break;
+            }
+            if character == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
         self.line = Some(line);
         self.column = Some(column);
         self
@@ -97,21 +109,4 @@ pub struct RefinementHint {
     pub line_text: String,
     pub signature: Option<String>,
     pub error: String,
-}
-
-fn line_column(source: &str, offset: usize) -> (usize, usize) {
-    let mut line = 1;
-    let mut column = 1;
-    for (index, character) in source.char_indices() {
-        if index >= offset {
-            break;
-        }
-        if character == '\n' {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
-        }
-    }
-    (line, column)
 }

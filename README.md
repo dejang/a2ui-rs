@@ -62,7 +62,7 @@ a2ui-core/src/
 ├── traits.rs          # ClientTransport, CatalogProvider, CatalogProviderV10
 ├── negotiation.rs     # negotiate_catalog(), negotiate_catalog_with_inline()
 ├── validation.rs      # validate_message(), parse_client_message_*(), serialize_message_*()
-├── prompt.rs          # build_prompt_context_v09*(), build_prompt_context_v10()
+├── prompt.rs          # build_prompt_context_v09_with_version(), build_prompt_context_v10()
 ├── message.rs         # v0.9 and v1.0 message builders
 └── error.rs           # A2uiError
 
@@ -129,13 +129,13 @@ println!("Using catalog: {}", result.catalog_id.as_str());
 ### 3. Build LLM Prompt Context
 
 ```rust
-use a2ui_core::prompt::build_prompt_context_v09;
+use a2ui_core::prompt::build_prompt_context_v09_with_version;
+use a2ui_types::common::SpecVersion;
 
 let catalog = my_catalog_provider.get_catalog(&result.catalog_id).unwrap();
 let schema = my_catalog_provider.get_catalog_schema(&result.catalog_id).unwrap();
 
-// Defaults to protocol version v0.9.1
-let prompt_ctx = build_prompt_context_v09(&catalog, &schema);
+let prompt_ctx = build_prompt_context_v09_with_version(&catalog, &schema, SpecVersion::V0_9_1);
 
 // Inject into your LLM system prompt
 let system_prompt = format!(
@@ -233,7 +233,7 @@ let call = FunctionCall {
     catalog_id: Some("https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json".to_string()),
     args: Some(json!({"screenIndex": 0})),
 };
-let call_msg = call_renderer_function_v10("call_123", call);
+let call_msg = call_renderer_function_v10_with_surface(Option::<String>::None, "call_123", call);
 ```
 
 ## Express and server-side macros

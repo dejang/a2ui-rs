@@ -180,7 +180,7 @@ pub fn compile(
         data_assignments: Vec::new(),
         tails: Vec::new(),
         surface_catalog_id: surface_catalog_id.clone(),
-        template_ids: collect_template_ids(program, catalogs),
+        template_ids: program.template_ids(),
         in_template: false,
         seen_ids: HashSet::new(),
         macro_error_policy: options.macro_error_policy,
@@ -247,7 +247,19 @@ pub fn compile(
                 "a root data-model assignment must be an object",
             ));
         }
-        set_path(&mut data_model, path, value)?;
+        if path == "/" || path.is_empty() {
+            data_model = value;
+        } else {
+            let segments: Vec<&str> = path
+                .split('/')
+                .filter(|segment| !segment.is_empty())
+                .collect();
+            if segments.is_empty() {
+                data_model = value;
+            } else {
+                set_segments(&mut data_model, &segments, value);
+            }
+        }
     }
 
     if update && surface_extensions.is_some() {
@@ -1530,7 +1542,7 @@ impl Scope<'_> {
                 }
             }
             if let Some(value) = values.get(&param.name) {
-                coerce_macro_value(param, value).map_err(|message| {
+                param.validate_value(value).map_err(|message| {
                     ExpressError::validation(message).with_signature(definition.signature())
                 })?;
             }
@@ -1630,7 +1642,7 @@ impl Scope<'_> {
                 ExpressError::validation(format!("macro parameter {name:?} has no value"))
             }),
             TemplateValue::Literal(value) => match value {
-                Value::String(text) => Ok(Value::String(interpolate(text, ctx.params)?)),
+                Value::String(text) => Ok(Value::String(ctx.interpolate(text)?)),
                 other => Ok(other.clone()),
             },
             TemplateValue::Transform { source, op } => {
@@ -1720,6 +1732,42 @@ struct TemplateValueContext<'a> {
     params: &'a HashMap<String, Value>,
     index: Option<usize>,
     catalog_id: Option<&'a str>,
+}
+
+impl TemplateValueContext<'_> {
+    fn interpolate(&self, text: &str) -> Result<String, ExpressError> {
+        let mut output = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("${") {
+            output.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
+                return Err(ExpressError::validation(
+                    "unterminated ${...} in macro template",
+                ));
+            };
+            let name = &after[..end];
+            let value = self.params.get(name).ok_or_else(|| {
+                ExpressError::validation(format!(
+                    "macro template refers to unknown parameter {name:?}"
+                ))
+            })?;
+            match value {
+                Value::String(text) => output.push_str(text),
+                Value::Number(number) => output.push_str(&number.to_string()),
+                Value::Bool(boolean) => output.push_str(&boolean.to_string()),
+                Value::Null => output.push_str("null"),
+                _ => {
+                    return Err(ExpressError::validation(format!(
+                        "macro parameter {name:?} is not a string, number, or boolean"
+                    )))
+                }
+            }
+            rest = &after[end + 1..];
+        }
+        output.push_str(rest);
+        Ok(output)
+    }
 }
 
 fn validate_expression_names(expr: &Expr, catalogs: &CatalogSet) -> Result<(), ExpressError> {
@@ -1812,100 +1860,6 @@ fn validate_enum_value(property: &PropertyDef, value: &Value) -> Result<(), Expr
     Ok(())
 }
 
-fn collect_template_ids(program: &Program, catalogs: &CatalogSet) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for statement in &program.statements {
-        match statement {
-            Stmt::Assign { value, .. } => {
-                if let ExprKind::Call(call) = &value.kind {
-                    collect_template_ids_in_call(call, catalogs, &mut ids);
-                }
-            }
-            Stmt::Call { call, .. } => {
-                collect_template_ids_in_call(call, catalogs, &mut ids);
-            }
-            _ => {}
-        }
-    }
-    ids
-}
-
-fn collect_template_ids_in_call(call: &CallExpr, catalogs: &CatalogSet, ids: &mut HashSet<String>) {
-    if call.name == "_template" {
-        if let Some(Arg::Positional(Expr {
-            kind: ExprKind::Variable(name),
-            ..
-        })) = call.args.get(1)
-        {
-            ids.insert(name.clone());
-        }
-    }
-    for arg in &call.args {
-        if let Arg::Positional(Expr {
-            kind: ExprKind::Call(inner),
-            ..
-        }) = arg
-        {
-            collect_template_ids_in_call(inner, catalogs, ids);
-        }
-    }
-    let _ = catalogs;
-}
-
-fn interpolate(text: &str, params: &HashMap<String, Value>) -> Result<String, ExpressError> {
-    let mut output = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("${") {
-        output.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else {
-            return Err(ExpressError::validation(
-                "unterminated ${...} in macro template",
-            ));
-        };
-        let name = &after[..end];
-        let value = params.get(name).ok_or_else(|| {
-            ExpressError::validation(format!(
-                "macro template refers to unknown parameter {name:?}"
-            ))
-        })?;
-        match value {
-            Value::String(text) => output.push_str(text),
-            Value::Number(number) => output.push_str(&number.to_string()),
-            Value::Bool(boolean) => output.push_str(&boolean.to_string()),
-            Value::Null => output.push_str("null"),
-            _ => {
-                return Err(ExpressError::validation(format!(
-                    "macro parameter {name:?} is not a string, number, or boolean"
-                )))
-            }
-        }
-        rest = &after[end + 1..];
-    }
-    output.push_str(rest);
-    Ok(output)
-}
-
-fn coerce_macro_value(param: &super::macros::MacroParam, value: &Value) -> Result<(), String> {
-    if value.is_object() && (value.get("@path").is_some() || value.get("@call").is_some()) {
-        return Ok(());
-    }
-    let ok = match param.ty {
-        super::macros::MacroParamType::String => value.is_string(),
-        super::macros::MacroParamType::Number => value.is_number(),
-        super::macros::MacroParamType::Boolean => value.is_boolean(),
-        super::macros::MacroParamType::Any => true,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
-            "macro argument {:?} expects {:?}",
-            param.name, param.ty
-        ))
-    }
-}
-
 fn normalize_path(path: &str) -> String {
     if path.is_empty() {
         "/".to_string()
@@ -1923,23 +1877,6 @@ fn literal_string(expr: &Expr, context: &str) -> Result<String, ExpressError> {
             "{context} must be a string literal"
         ))),
     }
-}
-
-fn set_path(root: &mut Value, path: &str, value: Value) -> Result<(), ExpressError> {
-    if path == "/" || path.is_empty() {
-        *root = value;
-        return Ok(());
-    }
-    let segments: Vec<&str> = path
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    if segments.is_empty() {
-        *root = value;
-        return Ok(());
-    }
-    set_segments(root, &segments, value);
-    Ok(())
 }
 
 fn set_segments(current: &mut Value, segments: &[&str], value: Value) {

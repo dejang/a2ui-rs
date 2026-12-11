@@ -154,11 +154,6 @@ impl UpdateDataModelBuilderV09 {
     }
 }
 
-/// Build a v0.9 `deleteSurface` message (defaults to protocol version `"v0.9.1"`).
-pub fn delete_surface_v09(surface_id: impl Into<String>) -> v09::ServerToClientMessage {
-    delete_surface_v09_with_version(surface_id, SpecVersion::V0_9_1)
-}
-
 /// Build a v0.9 `deleteSurface` message with an explicit protocol version.
 pub fn delete_surface_v09_with_version(
     surface_id: impl Into<String>,
@@ -344,14 +339,6 @@ pub fn delete_surface_v10(surface_id: impl Into<String>) -> v10::AgentToRenderer
     }
 }
 
-/// Build a v1.0 `callRendererFunction` message.
-pub fn call_renderer_function_v10(
-    function_call_id: impl Into<String>,
-    call_function: FunctionCall,
-) -> v10::AgentToRendererMessage {
-    call_renderer_function_v10_with_surface(Option::<String>::None, function_call_id, call_function)
-}
-
 /// Build a v1.0 `callRendererFunction` message with an explicit evaluation surface.
 pub fn call_renderer_function_v10_with_surface(
     surface_id: Option<impl Into<String>>,
@@ -440,7 +427,7 @@ mod tests {
 
     #[test]
     fn test_delete_surface_v09() {
-        let msg = delete_surface_v09("s1");
+        let msg = delete_surface_v09_with_version("s1", SpecVersion::V0_9_1);
         let ds = msg.delete_surface.unwrap();
         assert_eq!(ds.surface_id.as_str(), "s1");
     }
@@ -489,7 +476,7 @@ mod tests {
             ),
             args: Some(json!({"screenIndex": 0})),
         };
-        let msg = call_renderer_function_v10("call_1", call);
+        let msg = call_renderer_function_v10_with_surface(Option::<String>::None, "call_1", call);
 
         let crf = msg.call_renderer_function.unwrap();
         assert_eq!(crf.function_call_id, "call_1");
@@ -543,11 +530,6 @@ pub fn update_data_model(
     value: serde_json::Value,
 ) -> UpdateDataModelBuilder {
     UpdateDataModelBuilder::new(surface_id, value)
-}
-
-/// Build a stable 1.0 `deleteSurface` message.
-pub fn delete_surface(surface_id: impl Into<String>) -> v10::AgentToRendererMessage {
-    delete_surface_v10(surface_id)
 }
 
 #[cfg(test)]

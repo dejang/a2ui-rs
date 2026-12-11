@@ -151,19 +151,16 @@ $/title = "Enable notifications""#,
         );
     }
 
-    fn agent_function_catalogs() -> CatalogSet {
+    #[test]
+    fn standalone_function_call_emits_call_renderer_function() {
         let raw: Value = serde_json::from_str(include_str!(
             "data/conformance/catalogs/agent_functions_catalog_v1_0.json"
         ))
         .unwrap();
-        CatalogSet::from_json([raw]).unwrap()
-    }
-
-    #[test]
-    fn standalone_function_call_emits_call_renderer_function() {
+        let catalogs = CatalogSet::from_json([raw]).unwrap();
         let block = compile_str(
             r#"notify("Saved")"#,
-            &agent_function_catalogs(),
+            &catalogs,
             None,
             &CompileOptions::default(),
         )
