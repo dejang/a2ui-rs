@@ -87,6 +87,27 @@ impl<'a> CatalogValidator<'a> {
     }
 }
 
+fn build_ref_union(object: &serde_json::Map<String, Value>, section: &str) -> Value {
+    let refs: Vec<Value> = object
+        .get(section)
+        .and_then(Value::as_object)
+        .map(|entries| {
+            entries
+                .keys()
+                .map(|name| {
+                    let escaped = name.replace('~', "~0").replace('/', "~1");
+                    json!({"$ref": format!("#/{section}/{escaped}")})
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if refs.is_empty() {
+        json!({"not": {}})
+    } else {
+        json!({"oneOf": refs})
+    }
+}
+
 pub(super) fn normalize_catalog(catalog: &mut Value) {
     let Some(object) = catalog.as_object_mut() else {
         return;
@@ -104,53 +125,17 @@ pub(super) fn normalize_catalog(catalog: &mut Value) {
     if has_any_component && has_any_function {
         return;
     }
-    let components = (!has_any_component).then(|| {
-        object
-            .get("components")
-            .and_then(Value::as_object)
-            .map(|components| {
-                components
-                    .keys()
-                    .map(|name| json!({"$ref": format!("#/components/{name}")}))
-                    .collect::<Vec<Value>>()
-            })
-            .unwrap_or_default()
-    });
-    let functions = (!has_any_function).then(|| {
-        object
-            .get("functions")
-            .and_then(Value::as_object)
-            .map(|functions| {
-                functions
-                    .keys()
-                    .map(|name| json!({"$ref": format!("#/functions/{name}")}))
-                    .collect::<Vec<Value>>()
-            })
-            .unwrap_or_default()
-    });
+    let any_component = (!has_any_component).then(|| build_ref_union(object, "components"));
+    let any_function = (!has_any_function).then(|| build_ref_union(object, "functions"));
     let defs = object
         .entry("$defs".to_string())
         .or_insert_with(|| json!({}));
     if let Some(defs) = defs.as_object_mut() {
-        if let Some(components) = components {
-            defs.insert(
-                "anyComponent".to_string(),
-                if components.is_empty() {
-                    json!({"not": {}})
-                } else {
-                    json!({"oneOf": components})
-                },
-            );
+        if let Some(union) = any_component {
+            defs.insert("anyComponent".to_string(), union);
         }
-        if let Some(functions) = functions {
-            defs.insert(
-                "anyFunction".to_string(),
-                if functions.is_empty() {
-                    json!({"not": {}})
-                } else {
-                    json!({"oneOf": functions})
-                },
-            );
+        if let Some(union) = any_function {
+            defs.insert("anyFunction".to_string(), union);
         }
     }
 }
