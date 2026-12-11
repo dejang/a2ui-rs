@@ -72,12 +72,14 @@ mod tests {
                 surface_id: "s1".to_string(),
                 path: "/components/6/trigger".to_string(),
                 message: "\"submit\" is not valid".to_string(),
+                function_call_id: None,
             },
             ValidationError {
                 code: "SCHEMA_ERROR".to_string(),
                 surface_id: "s1".to_string(),
                 path: String::new(),
                 message: "root object missing required property".to_string(),
+                function_call_id: None,
             },
         ]);
         let rendered = err.to_string();

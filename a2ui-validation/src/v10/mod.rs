@@ -1,227 +1,186 @@
+mod cache;
 mod catalog;
 mod component;
 mod composition;
 mod diagnostics;
+mod documents;
+mod functions;
 mod messages;
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
-use jsonschema::{Resource, Retrieve, Uri};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::ValidationError;
 
-use self::catalog::{normalize_catalog, permissive_catalog, CatalogValidator};
+use self::cache::{
+    AgentActionSchema, CatalogEntryKind, CatalogState, CommonDefSchema, RegistryBase,
+    SharedDocumentSchema,
+};
+use self::catalog::CatalogValidator;
 use self::composition::CompositionValidator;
+use self::documents::CompiledValidator;
 use self::messages::AgentMessageValidator;
 
 #[derive(Clone)]
 pub struct StableSchemaRegistry {
-    base_uri: String,
-    catalog_placeholder: String,
-    documents: HashMap<String, Value>,
-    catalog: Value,
-}
-
-struct LocalRetriever {
-    base_uri: String,
-    catalog_placeholder: String,
-    documents: HashMap<String, Value>,
-    catalog: Value,
-}
-
-impl Retrieve for LocalRetriever {
-    fn retrieve(&self, uri: &Uri<&str>) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        let raw = uri.as_str();
-        if let Some(doc) = self.documents.get(raw) {
-            return Ok(doc.clone());
-        }
-        let file = raw.rsplit('/').next().unwrap_or(raw);
-        if file.starts_with(&self.catalog_placeholder) {
-            return Ok(self.catalog.clone());
-        }
-        for name in [
-            "common_types.json",
-            "agent_to_renderer.json",
-            "renderer_to_agent.json",
-            "catalog_definition.json",
-            "renderer_data_model.json",
-            "agent_capabilities.json",
-            "renderer_capabilities.json",
-        ] {
-            if file.starts_with(name) {
-                return self
-                    .documents
-                    .get(&format!("{}{name}", self.base_uri))
-                    .cloned()
-                    .ok_or_else(|| format!("vendored schema not registered: {name}").into());
-            }
-        }
-        Err(format!("refusing to resolve non-local schema reference: {raw}").into())
-    }
+    base: Arc<RegistryBase>,
+    catalog_state: Arc<CatalogState>,
+    envelope_function_call: bool,
 }
 
 impl StableSchemaRegistry {
     pub fn new() -> Self {
-        let base_uri = "https://a2ui.org/specification/v1_0/".to_string();
-        let catalog_placeholder = "catalog.json".to_string();
-        let mut documents = HashMap::new();
-        for (name, text) in [
-            (
-                "agent_to_renderer.json",
-                include_str!("../../schemas/v1_0/agent_to_renderer.json"),
-            ),
-            (
-                "renderer_to_agent.json",
-                include_str!("../../schemas/v1_0/renderer_to_agent.json"),
-            ),
-            (
-                "common_types.json",
-                include_str!("../../schemas/v1_0/common_types.json"),
-            ),
-            (
-                "catalog_definition.json",
-                include_str!("../../schemas/v1_0/catalog_definition.json"),
-            ),
-            (
-                "renderer_data_model.json",
-                include_str!("../../schemas/v1_0/renderer_data_model.json"),
-            ),
-            (
-                "agent_capabilities.json",
-                include_str!("../../schemas/v1_0/agent_capabilities.json"),
-            ),
-            (
-                "renderer_capabilities.json",
-                include_str!("../../schemas/v1_0/renderer_capabilities.json"),
-            ),
-        ] {
-            let value: Value = match serde_json::from_str(text) {
-                Ok(value) => value,
-                Err(err) => panic!("vendored schema {name} is not valid JSON: {err}"),
-            };
-            documents.insert(format!("{base_uri}{name}"), value);
-        }
-        let catalog = permissive_catalog(&base_uri, &catalog_placeholder, json!({}), json!({}));
+        let base = Arc::new(RegistryBase::new());
+        let catalog_state = Arc::new(CatalogState::from_parts(
+            base.default_catalog(),
+            None,
+            base.common_type_names(),
+        ));
         Self {
-            base_uri,
-            catalog_placeholder,
-            documents,
-            catalog,
+            base,
+            catalog_state,
+            envelope_function_call: false,
         }
     }
 
-    pub fn with_catalog(mut self, catalog: Value) -> Result<Self, Vec<ValidationError>> {
-        self.catalog = catalog;
-        normalize_catalog(&mut self.catalog);
-        let catalog = self.catalog.clone();
-        self.validate_catalog(&catalog, "")?;
-        Ok(self)
+    pub fn with_catalog(self, catalog: Value) -> Result<Self, Vec<ValidationError>> {
+        let state = CatalogState::from_catalog(catalog, self.base.common_type_names());
+        self.validate_catalog(state.catalog(), "")?;
+        Ok(Self {
+            base: self.base,
+            catalog_state: Arc::new(state),
+            envelope_function_call: self.envelope_function_call,
+        })
+    }
+
+    pub fn catalog(&self) -> &Value {
+        self.catalog_state.catalog()
     }
 
     pub(super) fn base_uri(&self) -> &str {
-        &self.base_uri
+        self.base.base_uri()
     }
 
-    pub(super) fn catalog(&self) -> &Value {
-        &self.catalog
+    pub(super) fn matches_catalog(&self, candidate: &Value) -> bool {
+        self.catalog_state.matches(candidate)
     }
 
     pub(super) fn with_catalog_override(&self, catalog: Value) -> Self {
-        let mut registry = self.clone();
-        registry.catalog = catalog;
-        normalize_catalog(&mut registry.catalog);
-        registry
-    }
-
-    pub(super) fn with_permissive_catalog(&self) -> Self {
-        let catalog = permissive_catalog(
-            &self.base_uri,
-            &self.catalog_placeholder,
-            json!({"type": "object", "additionalProperties": true}),
-            json!({"type": "object", "additionalProperties": true}),
-        );
-        self.with_catalog_override(catalog)
+        if self.matches_catalog(&catalog) {
+            return self.clone();
+        }
+        Self {
+            base: Arc::clone(&self.base),
+            catalog_state: Arc::new(CatalogState::from_catalog(
+                catalog,
+                self.base.common_type_names(),
+            )),
+            envelope_function_call: self.envelope_function_call,
+        }
     }
 
     pub(super) fn with_envelope_function_call(&self) -> Self {
-        let mut registry = self.clone();
-        let common_types_key = format!("{}common_types.json", self.base_uri);
-        if let Some(function_call) = registry
-            .documents
-            .get_mut(&common_types_key)
-            .and_then(|doc| doc.pointer_mut("/$defs/FunctionCall"))
-        {
-            *function_call = json!({
-                "type": "object",
-                "properties": {
-                    "@call": { "type": "string" },
-                    "args": {},
-                    "catalogId": {}
-                },
-                "required": ["@call"],
-                "additionalProperties": false
-            });
-        }
-        registry
-    }
-
-    fn retriever(&self) -> LocalRetriever {
-        LocalRetriever {
-            base_uri: self.base_uri.clone(),
-            catalog_placeholder: self.catalog_placeholder.clone(),
-            documents: self.documents.clone(),
-            catalog: self.catalog.clone(),
+        Self {
+            base: Arc::clone(&self.base),
+            catalog_state: Arc::clone(&self.catalog_state),
+            envelope_function_call: true,
         }
     }
 
     pub(super) fn document(&self, name: &str) -> Result<&Value, Vec<ValidationError>> {
-        self.documents
-            .get(&format!("{}{name}", self.base_uri))
-            .ok_or_else(|| {
-                vec![ValidationError {
-                    code: "SCHEMA_NOT_FOUND".to_string(),
-                    surface_id: String::new(),
-                    path: String::new(),
-                    message: format!("vendored schema not registered: {name}"),
-                }]
-            })
+        self.base.document(name, self.envelope_function_call)
     }
 
-    pub(super) fn compile(
-        &self,
-        schema: &Value,
-    ) -> Result<jsonschema::Validator, Vec<ValidationError>> {
-        let root_id = schema.get("$id").and_then(Value::as_str);
-        let mut options = jsonschema::options();
-        for (uri, doc) in &self.documents {
-            if root_id == Some(uri.as_str()) {
-                continue;
-            }
-            if let Ok(resource) = Resource::from_contents(doc.clone()) {
-                options.with_resource(uri.clone(), resource);
-            }
-        }
-        options
-            .with_retriever(self.retriever())
-            .build(schema)
-            .map_err(|error| {
-                vec![ValidationError {
-                    code: "SCHEMA_COMPILATION_ERROR".to_string(),
-                    surface_id: String::new(),
-                    path: "/".to_string(),
-                    message: error.to_string(),
-                }]
-            })
+    pub(super) fn checks_root_schema(&self) -> &Value {
+        self.base.checks_root_schema()
     }
 
-    pub(super) fn run(
+    pub(super) fn agent_to_renderer_envelope_validator(&self) -> &CompiledValidator {
+        self.base.agent_to_renderer_envelope_validator()
+    }
+
+    pub(in crate::v10) fn agent_action_validator(
         &self,
-        schema: &Value,
+        action: AgentActionSchema,
+    ) -> &CompiledValidator {
+        self.base.agent_action_validator(action)
+    }
+
+    pub(super) fn catalog_definition_validator(&self) -> &CompiledValidator {
+        self.base
+            .shared_document_validator(SharedDocumentSchema::CatalogDefinition)
+    }
+
+    pub(super) fn function_common_validator(&self) -> &CompiledValidator {
+        self.base.function_common_validator()
+    }
+
+    pub(super) fn accessibility_validator(&self) -> &CompiledValidator {
+        self.base.common_def_validator(
+            &self.catalog_state,
+            CommonDefSchema::Accessibility,
+            self.envelope_function_call,
+        )
+    }
+
+    pub(super) fn checks_validator(&self) -> &CompiledValidator {
+        self.base
+            .checks_validator(&self.catalog_state, self.envelope_function_call)
+    }
+
+    pub(super) fn index_system_function_validator(&self) -> &CompiledValidator {
+        self.base.common_def_validator(
+            &self.catalog_state,
+            CommonDefSchema::IndexSystemFunction,
+            self.envelope_function_call,
+        )
+    }
+
+    pub(super) fn component_validator(&self, component_type: &str) -> CompiledValidator {
+        self.catalog_state.entry_validator(
+            &self.base,
+            CatalogEntryKind::Component,
+            component_type,
+            self.envelope_function_call,
+        )
+    }
+
+    pub(super) fn any_component_validator(&self) -> &CompiledValidator {
+        self.catalog_state.any_entry_validator(
+            &self.base,
+            CatalogEntryKind::Component,
+            self.envelope_function_call,
+        )
+    }
+
+    pub(super) fn function_validator(&self, call_name: &str) -> CompiledValidator {
+        self.catalog_state.entry_validator(
+            &self.base,
+            CatalogEntryKind::Function,
+            call_name,
+            self.envelope_function_call,
+        )
+    }
+
+    pub(super) fn any_function_validator(&self) -> &CompiledValidator {
+        self.catalog_state.any_entry_validator(
+            &self.base,
+            CatalogEntryKind::Function,
+            self.envelope_function_call,
+        )
+    }
+
+    pub(super) fn run_cached(
+        &self,
+        compiled: &CompiledValidator,
         instance: &Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let validator = self.compile(schema)?;
+        let validator = match compiled {
+            Ok(validator) => validator,
+            Err(errors) => return Err(errors.clone()),
+        };
         let errors: Vec<ValidationError> = validator
             .iter_errors(instance)
             .map(|error| ValidationError {
@@ -229,6 +188,7 @@ impl StableSchemaRegistry {
                 surface_id: surface_id.to_string(),
                 path: error.instance_path.to_string(),
                 message: error.to_string(),
+                function_call_id: None,
             })
             .collect();
         if errors.is_empty() {
@@ -236,6 +196,28 @@ impl StableSchemaRegistry {
         } else {
             Err(errors)
         }
+    }
+
+    pub fn validate_common_type(
+        &self,
+        definition: &str,
+        value: &Value,
+        surface_id: &str,
+    ) -> Result<(), Vec<ValidationError>> {
+        let Some(compiled) = self.catalog_state.common_type_validator(
+            &self.base,
+            definition,
+            self.envelope_function_call,
+        ) else {
+            return Err(vec![ValidationError {
+                code: "SCHEMA_NOT_FOUND".to_string(),
+                surface_id: surface_id.to_string(),
+                path: String::new(),
+                message: format!("Unknown common type definition '{definition}'"),
+                function_call_id: None,
+            }]);
+        };
+        self.run_cached(compiled, value, surface_id)
     }
 
     pub fn validate_catalog(
@@ -260,6 +242,20 @@ impl StableSchemaRegistry {
         )
     }
 
+    pub fn validate_agent_to_renderer_with_registries(
+        &self,
+        message: &Value,
+        surface_default: Option<&str>,
+        resolve_registry: &dyn Fn(Option<&str>) -> Option<StableSchemaRegistry>,
+        surface_id: &str,
+    ) -> Result<(), Vec<ValidationError>> {
+        AgentMessageValidator::new(self, surface_id).validate_message_with_registries(
+            message,
+            surface_default,
+            resolve_registry,
+        )
+    }
+
     pub fn validate_component(
         &self,
         component: &Value,
@@ -281,7 +277,7 @@ impl StableSchemaRegistry {
         components: &[Value],
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let catalog = self.catalog.clone();
+        let catalog = self.catalog();
         self.validate_composition_with(components, &|_| Some(catalog.clone()), surface_id)
     }
 
@@ -299,8 +295,10 @@ impl StableSchemaRegistry {
         message: &Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let envelope = self.document("renderer_to_agent.json")?.clone();
-        self.run(&envelope, message, surface_id)
+        let compiled = self
+            .catalog_state
+            .renderer_to_agent_validator(&self.base, self.envelope_function_call);
+        self.run_cached(compiled, message, surface_id)
     }
 
     pub fn validate_renderer_to_agent_with_catalog(
@@ -318,8 +316,10 @@ impl StableSchemaRegistry {
         message: &Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let schema = self.document("renderer_data_model.json")?.clone();
-        self.run(&schema, message, surface_id)
+        let compiled = self
+            .base
+            .shared_document_validator(SharedDocumentSchema::RendererDataModel);
+        self.run_cached(compiled, message, surface_id)
     }
 
     pub fn validate_renderer_capabilities(
@@ -327,8 +327,10 @@ impl StableSchemaRegistry {
         capabilities: &Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let schema = self.document("renderer_capabilities.json")?.clone();
-        self.run(&schema, capabilities, surface_id)
+        let compiled = self
+            .base
+            .shared_document_validator(SharedDocumentSchema::RendererCapabilities);
+        self.run_cached(compiled, capabilities, surface_id)
     }
 
     pub fn validate_agent_capabilities(
@@ -336,8 +338,10 @@ impl StableSchemaRegistry {
         capabilities: &Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let schema = self.document("agent_capabilities.json")?.clone();
-        self.run(&schema, capabilities, surface_id)
+        let compiled = self
+            .base
+            .shared_document_validator(SharedDocumentSchema::AgentCapabilities);
+        self.run_cached(compiled, capabilities, surface_id)
     }
 }
 

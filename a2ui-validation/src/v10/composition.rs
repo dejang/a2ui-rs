@@ -4,6 +4,8 @@ use serde_json::Value;
 
 use crate::ValidationError;
 
+use super::escape_json_pointer;
+
 pub(super) struct CompositionValidator<'a> {
     resolve: &'a dyn Fn(&str) -> Option<Value>,
     surface_id: &'a str,
@@ -18,26 +20,29 @@ impl<'a> CompositionValidator<'a> {
     }
 
     pub(super) fn validate(&self, components: &[Value]) -> Result<(), Vec<ValidationError>> {
-        let mut types = HashMap::new();
-        for component in components {
+        let mut by_id: HashMap<String, (usize, String)> = HashMap::new();
+        for (index, component) in components.iter().enumerate() {
             if let (Some(id), Some(component_type)) = (
                 component.get("id").and_then(Value::as_str),
                 component.get("component").and_then(Value::as_str),
             ) {
-                types.insert(id.to_string(), component_type.to_string());
+                by_id.insert(id.to_string(), (index, component_type.to_string()));
             }
         }
 
         let mut errors = Vec::new();
-        for component in components {
+        for (parent_index, component) in components.iter().enumerate() {
             let Some(parent_type) = component.get("component").and_then(Value::as_str) else {
                 continue;
             };
             let parent_id = component.get("id").and_then(Value::as_str).unwrap_or("");
             let parent_catalog = (self.resolve)(parent_type);
-            let parent_def = parent_catalog
-                .as_ref()
-                .and_then(|catalog| catalog.pointer(&format!("/components/{parent_type}")));
+            let parent_def = parent_catalog.as_ref().and_then(|catalog| {
+                catalog
+                    .get("components")
+                    .and_then(Value::as_object)
+                    .and_then(|map| map.get(parent_type))
+            });
             let parent_allowed_children = parent_def
                 .and_then(|definition| definition.get("allowedChildren"))
                 .and_then(Value::as_array);
@@ -45,74 +50,88 @@ impl<'a> CompositionValidator<'a> {
             let children = parent_def
                 .map(|def| ComponentSchema(def).child_references(component))
                 .unwrap_or_default();
-            for child_id in children {
-                let Some(child_type) = types.get(&child_id) else {
+            for (child_id, field_path) in children {
+                let Some((child_index, child_type)) = by_id.get(&child_id) else {
                     continue;
                 };
                 let child_catalog = (self.resolve)(child_type);
-                let child_def = child_catalog
-                    .as_ref()
-                    .and_then(|catalog| catalog.pointer(&format!("/components/{child_type}")));
+                let child_def = child_catalog.as_ref().and_then(|catalog| {
+                    catalog
+                        .get("components")
+                        .and_then(Value::as_object)
+                        .and_then(|map| map.get(child_type.as_str()))
+                });
                 let child_allowed_parents = child_def
                     .and_then(|definition| definition.get("allowedParents"))
                     .and_then(Value::as_array);
 
-                let parent_allowed = child_allowed_parents.map_or(true, |allowed| {
-                    allowed
+                if let Some(allowed) = child_allowed_parents {
+                    let parent_allowed = allowed
                         .iter()
                         .filter_map(Value::as_str)
-                        .any(|allowed| allowed == parent_type)
-                });
-                if !parent_allowed {
-                    errors.push(ValidationError {
-                        code: "UNALLOWED_PARENT".to_string(),
-                        surface_id: self.surface_id.to_string(),
-                        path: format!("/components/{parent_id}"),
-                        message: format!(
-                            "component type {child_type:?} is not allowed under {parent_type:?}"
-                        ),
-                    });
+                        .any(|allowed_parent| allowed_parent == parent_type);
+                    if !parent_allowed {
+                        errors.push(ValidationError {
+                            code: "UNALLOWED_PARENT".to_string(),
+                            surface_id: self.surface_id.to_string(),
+                            path: format!("/components/{child_index}"),
+                            message: format!(
+                                "Component '{child_id}' ({child_type}) cannot be placed under parent '{parent_id}' ({parent_type}). Allowed parents: {}.",
+                                format_allowed_list(allowed)
+                            ),
+                            function_call_id: None,
+                        });
+                    }
                 }
 
-                let child_allowed = parent_allowed_children.map_or(true, |allowed| {
-                    allowed
+                if let Some(allowed) = parent_allowed_children {
+                    let child_allowed = allowed
                         .iter()
                         .filter_map(Value::as_str)
-                        .any(|allowed| allowed == child_type)
-                });
-                if !child_allowed {
-                    errors.push(ValidationError {
-                        code: "UNALLOWED_CHILD".to_string(),
-                        surface_id: self.surface_id.to_string(),
-                        path: format!("/components/{parent_id}"),
-                        message: format!(
-                            "component type {child_type:?} is not allowed inside {parent_type:?}"
-                        ),
-                    });
+                        .any(|allowed_child| allowed_child == child_type);
+                    if !child_allowed {
+                        errors.push(ValidationError {
+                            code: "UNALLOWED_CHILD".to_string(),
+                            surface_id: self.surface_id.to_string(),
+                            path: format!("/components/{parent_index}{field_path}"),
+                            message: format!(
+                                "Container '{parent_id}' ({parent_type}) cannot contain child '{child_id}' ({child_type}). Allowed children: {}.",
+                                format_allowed_list(allowed)
+                            ),
+                            function_call_id: None,
+                        });
+                    }
                 }
             }
         }
 
-        if let Some(root_type) = types.get("root") {
+        if let Some((root_index, root_type)) = by_id.get("root") {
             let root_catalog = (self.resolve)(root_type);
             let root_allowed = root_catalog
                 .as_ref()
-                .and_then(|catalog| catalog.pointer(&format!("/components/{root_type}")))
+                .and_then(|catalog| {
+                    catalog
+                        .get("components")
+                        .and_then(Value::as_object)
+                        .and_then(|map| map.get(root_type.as_str()))
+                })
                 .and_then(|definition| definition.get("allowedParents"))
                 .and_then(Value::as_array);
             if let Some(allowed) = root_allowed {
-                let allowed = allowed
+                let surface_allowed = allowed
                     .iter()
                     .filter_map(Value::as_str)
                     .any(|parent| parent == "Surface");
-                if !allowed {
+                if !surface_allowed {
                     errors.push(ValidationError {
                         code: "UNALLOWED_PARENT".to_string(),
                         surface_id: self.surface_id.to_string(),
-                        path: "/components/root".to_string(),
+                        path: format!("/components/{root_index}"),
                         message: format!(
-                            "component type {root_type:?} is not allowed as the surface root"
+                            "Component 'root' ({root_type}) cannot be placed under parent 'Surface' (Surface). Allowed parents: {}.",
+                            format_allowed_list(allowed)
                         ),
+                        function_call_id: None,
                     });
                 }
             }
@@ -144,7 +163,7 @@ impl<'a> ComponentSchema<'a> {
         properties
     }
 
-    fn child_references(&self, component: &Value) -> Vec<String> {
+    fn child_references(&self, component: &Value) -> Vec<(String, String)> {
         let mut children = Vec::new();
         for (name, schema) in self.properties() {
             let is_child = schema
@@ -163,32 +182,48 @@ impl<'a> ComponentSchema<'a> {
                 continue;
             }
             if let Some(value) = component.get(name) {
-                collect_child_reference(value, &mut children);
+                let field_base = format!("/{}", escape_json_pointer(name));
+                collect_child_reference(value, &field_base, &mut children);
             }
         }
         children
     }
 }
 
-fn collect_child_reference(value: &Value, children: &mut Vec<String>) {
+fn collect_child_reference(value: &Value, base_path: &str, children: &mut Vec<(String, String)>) {
     match value {
-        Value::String(id) => children.push(id.clone()),
+        Value::String(id) => children.push((id.clone(), base_path.to_string())),
         Value::Array(items) => {
-            for item in items {
+            for (index, item) in items.iter().enumerate() {
+                let item_path = format!("{base_path}/{index}");
                 if let Value::String(id) = item {
-                    children.push(id.clone());
+                    children.push((id.clone(), item_path));
                 } else {
-                    collect_child_reference(item, children);
+                    collect_child_reference(item, &item_path, children);
                 }
             }
         }
         Value::Object(map) => {
             if let Some(component_id) = map.get("componentId").and_then(Value::as_str) {
-                children.push(component_id.to_string());
+                children.push((component_id.to_string(), format!("{base_path}/componentId")));
             }
         }
         _ => {}
     }
+}
+
+fn format_allowed_list(allowed: &[Value]) -> String {
+    let mut out = String::from("[");
+    for (index, item) in allowed.iter().filter_map(Value::as_str).enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push('\'');
+        out.push_str(item);
+        out.push('\'');
+    }
+    out.push(']');
+    out
 }
 
 #[cfg(test)]

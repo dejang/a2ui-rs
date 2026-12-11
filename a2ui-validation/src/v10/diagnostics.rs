@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::ValidationError;
 
+use super::documents::CompiledValidator;
 use super::{escape_json_pointer, StableSchemaRegistry};
 
 pub(super) struct BodyPropertyFilter<'a> {
@@ -38,14 +39,15 @@ impl<'a> SchemaDiagnosticFormatter<'a> {
 
     pub(super) fn run(
         &self,
-        schema: &Value,
+        compiled: &CompiledValidator,
         root_schema: &Value,
         instance: &Value,
         body_filter: Option<BodyPropertyFilter<'_>>,
     ) -> Vec<ValidationError> {
-        let validator = match self.registry.compile(schema) {
+        let validator = match compiled {
             Ok(validator) => validator,
-            Err(mut compile_errors) => {
+            Err(compile_errors) => {
+                let mut compile_errors = compile_errors.clone();
                 for error in &mut compile_errors {
                     error.surface_id = self.surface_id.to_string();
                 }
@@ -107,110 +109,32 @@ impl<'a> SchemaDiagnosticFormatter<'a> {
     ) -> ValidationError {
         let base_path = error.instance_path.to_string();
         let prefix = self.prefix();
-        let trimmed = base_path.trim_start_matches('/');
-        let field_prefix = if trimmed.is_empty() {
-            String::new()
-        } else {
-            let segment = trimmed
-                .rsplit('/')
-                .next()
-                .unwrap_or(trimmed)
-                .replace("~1", "/")
-                .replace("~0", "~");
-            format!("'{segment}': ")
-        };
-
-        match &error.kind {
-            ValidationErrorKind::Required { property } => {
-                let missing = property
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| property.to_string());
-                let escaped = escape_json_pointer(&missing);
-                let path = if base_path.is_empty() || base_path == "/" {
-                    format!("/{escaped}")
-                } else {
-                    format!("{base_path}/{escaped}")
-                };
-                self.make_error(
-                    path,
-                    format!("{prefix}: Missing required property '{missing}'"),
-                )
-            }
-            ValidationErrorKind::UnevaluatedProperties { unexpected }
-            | ValidationErrorKind::AdditionalProperties { unexpected } => {
-                buf.clear();
-                for key in unexpected {
-                    if !buf.is_empty() {
-                        buf.push_str(", ");
-                    }
-                    let _ = write!(buf, "'{key}'");
-                }
-                self.make_error(
-                    base_path,
-                    format!("{prefix}: Unrecognized key(s) in object: {buf}"),
-                )
-            }
-            ValidationErrorKind::Enum { options } => {
-                buf.clear();
-                if let Some(items) = options.as_array() {
-                    for item in items {
-                        if !buf.is_empty() {
-                            buf.push_str(" | ");
-                        }
-                        let _ = write!(buf, "{item}");
-                    }
-                } else {
-                    let _ = write!(buf, "{options}");
-                }
-                self.make_error(
-                    base_path,
-                    format!(
-                        "{prefix}: {field_prefix}Invalid enum value {}. Expected {buf}",
-                        error.instance
-                    ),
-                )
-            }
-            ValidationErrorKind::Type { kind } => {
-                buf.clear();
-                match kind {
-                    TypeKind::Single(ty) => {
-                        let _ = write!(buf, "{ty}");
-                    }
-                    TypeKind::Multiple(types) => {
-                        for ty in *types {
-                            if !buf.is_empty() {
-                                buf.push_str(" | ");
-                            }
-                            let _ = write!(buf, "{ty}");
-                        }
-                    }
-                }
-                let actual = PrimitiveType::from(error.instance.as_ref());
-                self.make_error(
-                    base_path,
-                    format!("{prefix}: {field_prefix}Expected {buf}, received {actual}"),
-                )
-            }
-            ValidationErrorKind::Constant { expected_value } => self.make_error(
-                base_path,
-                format!(
-                    "{prefix}: {field_prefix}Expected constant {expected_value}, received {}",
-                    error.instance
-                ),
-            ),
+        if matches!(
+            error.kind,
             ValidationErrorKind::OneOfNotValid
-            | ValidationErrorKind::OneOfMultipleValid
-            | ValidationErrorKind::AnyOf => {
-                let actual = PrimitiveType::from(error.instance.as_ref());
-                let multiple = matches!(error.kind, ValidationErrorKind::OneOfMultipleValid);
-                let detail = self
-                    .describe_union(root_schema, &base_path, actual, multiple)
-                    .unwrap_or_else(|| error.to_string());
-                self.make_error(base_path, format!("{prefix}: {field_prefix}{detail}"))
-            }
-            _ => self.make_error(base_path, format!("{prefix}: {field_prefix}{error}")),
+                | ValidationErrorKind::OneOfMultipleValid
+                | ValidationErrorKind::AnyOf
+        ) {
+            let trimmed = base_path.trim_start_matches('/');
+            let field_prefix = if trimmed.is_empty() {
+                String::new()
+            } else {
+                let segment = trimmed
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(trimmed)
+                    .replace("~1", "/")
+                    .replace("~0", "~");
+                format!("'{segment}': ")
+            };
+            let actual = PrimitiveType::from(error.instance.as_ref());
+            let multiple = matches!(error.kind, ValidationErrorKind::OneOfMultipleValid);
+            let detail = self
+                .describe_union(root_schema, &base_path, actual, multiple)
+                .unwrap_or_else(|| error.to_string());
+            return self.make_error(base_path, format!("{prefix}: {field_prefix}{detail}"));
         }
+        format_schema_error(error, self.surface_id, Some(&prefix), buf)
     }
 
     fn describe_union(
@@ -320,7 +244,152 @@ impl<'a> SchemaDiagnosticFormatter<'a> {
             surface_id: self.surface_id.to_string(),
             path,
             message,
+            function_call_id: None,
         }
+    }
+}
+
+pub(super) fn run_formatted(
+    compiled: &CompiledValidator,
+    instance: &Value,
+    surface_id: &str,
+) -> Result<(), Vec<ValidationError>> {
+    let validator = match compiled {
+        Ok(validator) => validator,
+        Err(compile_errors) => {
+            let mut compile_errors = compile_errors.clone();
+            for error in &mut compile_errors {
+                error.surface_id = surface_id.to_string();
+            }
+            return Err(compile_errors);
+        }
+    };
+    let mut buf = String::new();
+    let errors: Vec<ValidationError> = validator
+        .iter_errors(instance)
+        .map(|error| format_schema_error(&error, surface_id, None, &mut buf))
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+pub(super) fn format_schema_error(
+    error: &jsonschema::ValidationError<'_>,
+    surface_id: &str,
+    prefix: Option<&str>,
+    buf: &mut String,
+) -> ValidationError {
+    let base_path = error.instance_path.to_string();
+    let trimmed = base_path.trim_start_matches('/');
+    let field_prefix = if trimmed.is_empty() {
+        String::new()
+    } else {
+        let segment = trimmed
+            .rsplit('/')
+            .next()
+            .unwrap_or(trimmed)
+            .replace("~1", "/")
+            .replace("~0", "~");
+        format!("'{segment}': ")
+    };
+    let make = |path: String, detail: String| ValidationError {
+        code: "VALIDATION_FAILED".to_string(),
+        surface_id: surface_id.to_string(),
+        path,
+        message: match prefix {
+            Some(prefix) => format!("{prefix}: {detail}"),
+            None => detail,
+        },
+        function_call_id: None,
+    };
+
+    match &error.kind {
+        ValidationErrorKind::Required { property } => {
+            let missing = property
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| property.to_string());
+            let escaped = escape_json_pointer(&missing);
+            let path = if base_path.is_empty() || base_path == "/" {
+                format!("/{escaped}")
+            } else {
+                format!("{base_path}/{escaped}")
+            };
+            make(path, format!("Missing required property '{missing}'"))
+        }
+        ValidationErrorKind::UnevaluatedProperties { unexpected }
+        | ValidationErrorKind::AdditionalProperties { unexpected } => {
+            buf.clear();
+            for key in unexpected {
+                if !buf.is_empty() {
+                    buf.push_str(", ");
+                }
+                let _ = write!(buf, "'{key}'");
+            }
+            let path = if unexpected.len() == 1 {
+                let escaped = escape_json_pointer(&unexpected[0]);
+                if base_path.is_empty() || base_path == "/" {
+                    format!("/{escaped}")
+                } else {
+                    format!("{base_path}/{escaped}")
+                }
+            } else {
+                base_path
+            };
+            make(path, format!("Unrecognized key(s) in object: {buf}"))
+        }
+        ValidationErrorKind::Enum { options } => {
+            buf.clear();
+            if let Some(items) = options.as_array() {
+                for item in items {
+                    if !buf.is_empty() {
+                        buf.push_str(" | ");
+                    }
+                    let _ = write!(buf, "{item}");
+                }
+            } else {
+                let _ = write!(buf, "{options}");
+            }
+            make(
+                base_path,
+                format!(
+                    "{field_prefix}Invalid enum value {}. Expected {buf}",
+                    error.instance
+                ),
+            )
+        }
+        ValidationErrorKind::Type { kind } => {
+            buf.clear();
+            match kind {
+                TypeKind::Single(ty) => {
+                    let _ = write!(buf, "{ty}");
+                }
+                TypeKind::Multiple(types) => {
+                    for ty in *types {
+                        if !buf.is_empty() {
+                            buf.push_str(" | ");
+                        }
+                        let _ = write!(buf, "{ty}");
+                    }
+                }
+            }
+            let actual = PrimitiveType::from(error.instance.as_ref());
+            make(
+                base_path,
+                format!("{field_prefix}Expected {buf}, received {actual}"),
+            )
+        }
+        ValidationErrorKind::Constant { expected_value } => make(
+            base_path,
+            format!(
+                "{field_prefix}Expected constant {expected_value}, received {}",
+                error.instance
+            ),
+        ),
+        _ => make(base_path, format!("{field_prefix}{error}")),
     }
 }
 

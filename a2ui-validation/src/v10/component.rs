@@ -1,10 +1,8 @@
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::ValidationError;
 
-use super::catalog::{
-    check_any_component, encode_ref_segment, AnyComponentCheck, ComponentSchemaInfo,
-};
+use super::catalog::{check_any_component, AnyComponentCheck, ComponentSchemaInfo};
 use super::diagnostics::{BodyPropertyFilter, SchemaDiagnosticFormatter};
 use super::{escape_json_pointer, is_uax31_identifier, rebase_errors, StableSchemaRegistry};
 
@@ -91,40 +89,40 @@ impl<'a> ComponentValidator<'a> {
         );
         self.validate_mixins(&mixins, schema_info.checkable, &formatter, &mut errors);
 
-        let encoded = encode_ref_segment(component_type);
-        let body_schema = json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$id": format!("{}__component_{encoded}.json", self.registry.base_uri()),
-            "allOf": [
-                { "$ref": format!("catalog.json#/components/{encoded}") }
-            ],
-            "unevaluatedProperties": false
-        });
+        let compiled = self.registry.component_validator(component_type);
         let filter = BodyPropertyFilter {
             known_properties: &schema_info.known_properties,
             allows_additional: schema_info.allows_additional,
         };
         let body_value = Value::Object(body);
-        errors.extend(formatter.run(&body_schema, comp_schema, &body_value, Some(filter)));
+        errors.extend(formatter.run(&compiled, comp_schema, &body_value, Some(filter)));
 
         if errors.is_empty() && any_component_check == AnyComponentCheck::NeedsSchemaCheck {
             let mut candidate = body_value;
             if let Some(any_comp) = catalog.pointer("/$defs/anyComponent") {
-                if ComponentSchemaInfo::inspect(any_comp, catalog).declares_id {
-                    if let (Some(obj), Some(id_val)) = (candidate.as_object_mut(), map.get("id")) {
-                        obj.entry("id".to_string())
-                            .or_insert_with(|| id_val.clone());
+                let any_info = ComponentSchemaInfo::inspect(any_comp, catalog);
+                if let Some(obj) = candidate.as_object_mut() {
+                    if any_info.declares_id {
+                        if let Some(id_val) = map.get("id") {
+                            obj.entry("id".to_string())
+                                .or_insert_with(|| id_val.clone());
+                        }
+                    }
+                    if any_info.declares_component {
+                        if let Some(comp_val) = map.get("component") {
+                            obj.entry("component".to_string())
+                                .or_insert_with(|| comp_val.clone());
+                        }
                     }
                 }
             }
-            let any_schema = json!({
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "$id": format!("{}__component_any.json", self.registry.base_uri()),
-                "$ref": "catalog.json#/$defs/anyComponent"
-            });
             if self
                 .registry
-                .run(&any_schema, &candidate, self.surface_id)
+                .run_cached(
+                    self.registry.any_component_validator(),
+                    &candidate,
+                    self.surface_id,
+                )
                 .is_err()
             {
                 errors.push(self.err(
@@ -244,7 +242,9 @@ impl<'a> ComponentValidator<'a> {
     ) -> (Map<String, Value>, Vec<ExtractedMixin<'b>>) {
         let mut body = Map::new();
         for (key, value) in map {
-            if key == "id" && !schema_info.declares_id {
+            if (key == "id" && !schema_info.declares_id)
+                || (key == "component" && !schema_info.declares_component)
+            {
                 continue;
             }
             if matches!(
@@ -331,18 +331,19 @@ impl<'a> ComponentValidator<'a> {
                     }
                 }
                 "accessibility" => {
-                    let schema = json!({
-                        "$schema": "https://json-schema.org/draft/2020-12/schema",
-                        "$id": format!("{}__accessibility.json", self.registry.base_uri()),
-                        "$ref": "common_types.json#/$defs/AccessibilityAttributes"
-                    });
+                    let fallback = Value::Null;
                     let root_schema = self
                         .registry
                         .document("common_types.json")
                         .ok()
                         .and_then(|doc| doc.pointer("/$defs/AccessibilityAttributes"))
-                        .unwrap_or(&schema);
-                    let mut sub_errors = formatter.run(&schema, root_schema, value, None);
+                        .unwrap_or(&fallback);
+                    let mut sub_errors = formatter.run(
+                        self.registry.accessibility_validator(),
+                        root_schema,
+                        value,
+                        None,
+                    );
                     rebase_errors(&mut sub_errors, &format!("/{wire_key}"));
                     errors.extend(sub_errors);
                 }
@@ -355,13 +356,12 @@ impl<'a> ComponentValidator<'a> {
                             ),
                         ));
                     } else {
-                        let schema = json!({
-                            "$schema": "https://json-schema.org/draft/2020-12/schema",
-                            "$id": format!("{}__checks.json", self.registry.base_uri()),
-                            "type": "array",
-                            "items": { "$ref": "common_types.json#/$defs/CheckRule" }
-                        });
-                        let mut sub_errors = formatter.run(&schema, &schema, value, None);
+                        let mut sub_errors = formatter.run(
+                            self.registry.checks_validator(),
+                            self.registry.checks_root_schema(),
+                            value,
+                            None,
+                        );
                         rebase_errors(&mut sub_errors, &format!("/{wire_key}"));
                         errors.extend(sub_errors);
                     }
@@ -429,6 +429,7 @@ impl<'a> ComponentValidator<'a> {
             surface_id: self.surface_id.to_string(),
             path: path.into(),
             message: message.into(),
+            function_call_id: None,
         }
     }
 }

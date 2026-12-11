@@ -29,6 +29,7 @@ impl<'a> CatalogValidator<'a> {
                     surface_id: surface_id.to_string(),
                     path: "/protocolVersion".to_string(),
                     message: format!("A2UI 1.0 validation requires a 1.0 catalog, found {other:?}"),
+                    function_call_id: None,
                 }]);
             }
             None => {
@@ -38,6 +39,7 @@ impl<'a> CatalogValidator<'a> {
                     path: "/protocolVersion".to_string(),
                     message: "A2UI 1.0 catalogs must declare \"protocolVersion\": \"1.0\""
                         .to_string(),
+                    function_call_id: None,
                 }]);
             }
         }
@@ -49,11 +51,12 @@ impl<'a> CatalogValidator<'a> {
                 message: format!(
                     "catalog $ref {reference:?} is not local, its own components/functions, or common_types.json"
                 ),
+                function_call_id: None,
             }]);
         }
-        let schema = self.registry.document("catalog_definition.json")?.clone();
+        let compiled = self.registry.catalog_definition_validator();
         self.registry
-            .run(&schema, catalog, surface_id)
+            .run_cached(compiled, catalog, surface_id)
             .map_err(|mut errors| {
                 for error in &mut errors {
                     error.code = "CATALOG_ERROR".to_string();
@@ -116,7 +119,91 @@ fn build_ref_union(object: &serde_json::Map<String, Value>, section: &str) -> Va
     }
 }
 
-pub(super) fn normalize_catalog(catalog: &mut Value) {
+fn has_rewritable_common_ref(
+    value: &Value,
+    local_defs: &HashSet<&str>,
+    common_defs: &HashSet<String>,
+) -> bool {
+    match value {
+        Value::Object(map) => {
+            if let Some(rest) = map
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|reference| reference.strip_prefix("#/$defs/"))
+            {
+                let def_name = rest.split('/').next().unwrap_or("");
+                if !local_defs.contains(def_name) && common_defs.contains(def_name) {
+                    return true;
+                }
+            }
+            map.values()
+                .any(|nested| has_rewritable_common_ref(nested, local_defs, common_defs))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|item| has_rewritable_common_ref(item, local_defs, common_defs)),
+        _ => false,
+    }
+}
+
+fn rewrite_local_common_refs(
+    value: &mut Value,
+    local_defs: &HashSet<String>,
+    common_defs: &HashSet<String>,
+) {
+    match value {
+        Value::Object(map) => {
+            if let Some(ref_val) = map.get_mut("$ref") {
+                if let Some(rest) = ref_val
+                    .as_str()
+                    .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                {
+                    let def_name = rest.split('/').next().unwrap_or("");
+                    if !local_defs.contains(def_name) && common_defs.contains(def_name) {
+                        *ref_val = Value::String(format!("common_types.json#/$defs/{rest}"));
+                    }
+                }
+            }
+            for nested in map.values_mut() {
+                rewrite_local_common_refs(nested, local_defs, common_defs);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_local_common_refs(item, local_defs, common_defs);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn needs_normalization(catalog: &Value, common_defs: &HashSet<String>) -> bool {
+    let Some(object) = catalog.as_object() else {
+        return false;
+    };
+    let local_defs: HashSet<&str> = object
+        .get("$defs")
+        .and_then(Value::as_object)
+        .map(|defs| defs.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let missing_defs = match object.get("$defs") {
+        Some(Value::Object(defs)) => {
+            !defs.contains_key("anyComponent") || !defs.contains_key("anyFunction")
+        }
+        Some(_) => false,
+        None => true,
+    };
+    missing_defs || has_rewritable_common_ref(catalog, &local_defs, common_defs)
+}
+
+pub(super) fn normalize_catalog(catalog: &mut Value, common_defs: &HashSet<String>) {
+    let local_defs: HashSet<String> = catalog
+        .get("$defs")
+        .and_then(Value::as_object)
+        .map(|defs| defs.keys().cloned().collect())
+        .unwrap_or_default();
+    rewrite_local_common_refs(catalog, &local_defs, common_defs);
+
     let Some(object) = catalog.as_object_mut() else {
         return;
     };
@@ -168,6 +255,7 @@ pub(super) struct ComponentSchemaInfo {
     pub(super) custom_keys: HashSet<&'static str>,
     pub(super) checkable: bool,
     pub(super) declares_id: bool,
+    pub(super) declares_component: bool,
     pub(super) known_properties: HashSet<String>,
     pub(super) allows_additional: bool,
 }
@@ -178,6 +266,7 @@ impl ComponentSchemaInfo {
             custom_keys: HashSet::new(),
             checkable: false,
             declares_id: false,
+            declares_component: false,
             known_properties: HashSet::new(),
             allows_additional: false,
         };
@@ -214,6 +303,9 @@ impl ComponentSchemaInfo {
                 let has_inline_id = props.contains_key("id");
                 if has_inline_id {
                     info.declares_id = true;
+                }
+                if props.contains_key("component") {
+                    info.declares_component = true;
                 }
                 for (key, prop_schema) in props {
                     info.known_properties.insert(key.clone());
@@ -257,12 +349,13 @@ impl ComponentSchemaInfo {
                     }
                 }
             }
-            if !info.declares_id {
+            if !info.declares_id || !info.declares_component {
                 if let Some(required) = map.get("required").and_then(Value::as_array) {
                     for item in required {
                         if item.as_str() == Some("id") {
                             info.declares_id = true;
-                            break;
+                        } else if item.as_str() == Some("component") {
+                            info.declares_component = true;
                         }
                     }
                 }

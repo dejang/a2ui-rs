@@ -224,7 +224,12 @@ mod tests {
         let no_fn_errors = validate(&call_ping, &without_functions).unwrap_err();
         assert!(!no_fn_errors.is_empty());
         assert!(
-            no_fn_errors.iter().all(|e| e.code == "VALIDATION_FAILED"),
+            no_fn_errors.iter().all(|e| {
+                e.code == "INVALID_FUNCTION_CALL"
+                    && e.surface_id.is_empty()
+                    && e.function_call_id.as_deref() == Some("fc_1")
+                    && e.path == "/callFunction"
+            }),
             "{no_fn_errors:?}"
         );
 
@@ -522,16 +527,17 @@ mod tests {
             .is_ok());
 
         let call_cases = json!([
-            ["CATALOG_NOT_FOUND", "/callRendererFunction/callFunction/catalogId", true, { "version": "1.0", "callRendererFunction": { "functionCallId": "f1", "callFunction": { "@call": "rendererOnlyFn", "catalogId": "https://example.com/missing.json", "args": { "target": "x" } } } }],
-            ["VALIDATION_FAILED", "/callRendererFunction/callFunction", false, { "version": "1.0", "callRendererFunction": { "functionCallId": "f2", "callFunction": { "@call": "unknownRendererFn", "catalogId": p } } }],
-            ["VALIDATION_FAILED", "/callRendererFunction/callFunction", false, { "version": "1.0", "callRendererFunction": { "functionCallId": "f3", "callFunction": { "@call": "rendererOnlyFn", "catalogId": p, "args": { "target": 123 } } } }],
-            ["VALIDATION_FAILED", "/callRendererFunction/callFunction/args/value", true, { "version": "1.0", "callRendererFunction": { "functionCallId": "f4", "callFunction": { "@call": "format", "catalogId": p, "args": { "value": { "@call": "crossSecret", "catalogId": s } } } } }],
-            ["VALIDATION_FAILED", "/updateDataModel/path", true, { "version": "1.0", "updateDataModel": { "surfaceId": "s1", "path": "no_leading_slash", "value": 1 } }]
+            ["INVALID_FUNCTION_CALL", "/callFunction/catalogId", true, "f1", { "version": "1.0", "callRendererFunction": { "functionCallId": "f1", "callFunction": { "@call": "rendererOnlyFn", "catalogId": "https://example.com/missing.json", "args": { "target": "x" } } } }],
+            ["INVALID_FUNCTION_CALL", "/callFunction", false, "f2", { "version": "1.0", "callRendererFunction": { "functionCallId": "f2", "callFunction": { "@call": "unknownRendererFn", "catalogId": p } } }],
+            ["INVALID_FUNCTION_CALL", "/callFunction", false, "f3", { "version": "1.0", "callRendererFunction": { "functionCallId": "f3", "callFunction": { "@call": "rendererOnlyFn", "catalogId": p, "args": { "target": 123 } } } }],
+            ["INVALID_FUNCTION_CALL", "/callFunction/args/value", true, "f4", { "version": "1.0", "callRendererFunction": { "functionCallId": "f4", "callFunction": { "@call": "format", "catalogId": p, "args": { "value": { "@call": "crossSecret", "catalogId": s } } } } }],
+            ["VALIDATION_FAILED", "/path", true, null, { "version": "1.0", "updateDataModel": { "surfaceId": "s1", "path": "no_leading_slash", "value": 1 } }]
         ]);
         for c in call_cases.as_array().unwrap() {
             let errs = registry
-                .validate_agent_to_renderer(&c[3], Some(p), &multi_catalog, "s1")
+                .validate_agent_to_renderer(&c[4], Some(p), &multi_catalog, "s1")
                 .unwrap_err();
+            let expected_fc = c[3].as_str();
             assert!(
                 has_err(
                     &errs,
@@ -539,7 +545,10 @@ mod tests {
                     c[1].as_str().unwrap(),
                     c[2].as_bool().unwrap(),
                     ""
-                ),
+                ) && errs.iter().all(|e| {
+                    e.function_call_id.as_deref() == expected_fc
+                        && (expected_fc.is_none() || e.surface_id.is_empty())
+                }),
                 "{errs:?}"
             );
         }
