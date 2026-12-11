@@ -376,7 +376,7 @@ impl CompileOptions {
                             function.name
                         )));
                     }
-                    let mut call_function = scope.compile_function_call(call, &function)?;
+                    let mut call_function = scope.compile_function_call(call, function)?;
                     if call_function.catalog_id.is_none() {
                         call_function.catalog_id = Some(function.catalog_id.clone());
                     }
@@ -437,7 +437,7 @@ struct Scope<'a> {
     macro_error_policy: MacroErrorPolicy,
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
     fn compile_component(&mut self, call: &CallExpr, id: String) -> Result<String, ExpressError> {
         if let Some(macros) = self.macros {
             if macros.has_macro(&call.name) {
@@ -560,12 +560,11 @@ impl Scope<'_> {
                         }
                         if all_checks {
                             checks.clear();
+                            let component_snapshot = self.components[index].clone();
                             for item in items {
                                 if let ExprKind::Check(check) = &item.kind {
-                                    checks.push(self.compile_check_expr(
-                                        check,
-                                        &self.components[index].clone(),
-                                    )?);
+                                    checks
+                                        .push(self.compile_check_expr(check, &component_snapshot)?);
                                 }
                             }
                             if let Some(map) = self.components[index].as_object_mut() {
@@ -948,7 +947,7 @@ impl Scope<'_> {
             }
             if !call.name.starts_with('@') {
                 let function = self.resolve_function(call)?;
-                let call = self.compile_function_call(call, &function)?;
+                let call = self.compile_function_call(call, function)?;
                 return Ok(
                     json!({ "functionCall": Value::Object(call.to_value().as_object().cloned().unwrap_or_default()) }),
                 );
@@ -1098,7 +1097,7 @@ impl Scope<'_> {
                 _ => {
                     let function = self.resolve_function(call)?;
                     Ok(Value::Object(
-                        self.compile_function_call(call, &function)?
+                        self.compile_function_call(call, function)?
                             .to_value()
                             .as_object()
                             .cloned()
@@ -1191,7 +1190,7 @@ impl Scope<'_> {
         Ok(value)
     }
 
-    fn resolve_function(&self, call: &CallExpr) -> Result<FunctionDef, ExpressError> {
+    fn resolve_function(&self, call: &CallExpr) -> Result<&'a FunctionDef, ExpressError> {
         if call.name.starts_with('@') {
             return Err(ExpressError::validation(format!(
                 "system function {} cannot be resolved through a catalog",
@@ -1205,15 +1204,11 @@ impl Scope<'_> {
                     kind: ExprKind::String(value),
                     ..
                 },
-            ) if name == "catalogId" => Some(value.clone()),
+            ) if name == "catalogId" => Some(value.as_str()),
             _ => None,
         });
         self.catalogs
-            .function(
-                &call.name,
-                explicit.as_deref().or(self.surface_catalog_id.as_deref()),
-            )
-            .cloned()
+            .function(&call.name, explicit.or(self.surface_catalog_id.as_deref()))
             .map_err(|error| error.with_signature(format!("{}(...)", call.name)))
     }
 
@@ -1226,18 +1221,13 @@ impl Scope<'_> {
         let mut explicit_catalog = None;
         let mut positional = 0usize;
         let mut supplied = HashSet::new();
-        let arg_defs: HashMap<&str, &PropertyDef> = function
-            .args
-            .iter()
-            .map(|arg| (arg.name.as_str(), arg))
-            .collect();
         for arg in &call.args {
             match arg {
                 Arg::Named(name, expr) if name == "catalogId" => {
                     explicit_catalog = Some(literal_string(expr, "catalogId")?);
                 }
                 Arg::Named(name, expr) => {
-                    let Some(definition) = arg_defs.get(name.as_str()).copied() else {
+                    let Some(definition) = function.arg(name) else {
                         return Err(ExpressError::validation(format!(
                             "function {} has no argument {name:?}",
                             function.name
@@ -1319,8 +1309,7 @@ impl Scope<'_> {
         });
         let function = self
             .catalogs
-            .function(&check.name, explicit_catalog.as_deref())?
-            .clone();
+            .function(&check.name, explicit_catalog.as_deref())?;
 
         let mut catalog_id = explicit_catalog;
         let mut message = None;
@@ -1334,11 +1323,6 @@ impl Scope<'_> {
             .iter()
             .filter(|arg| arg.name != "value")
             .collect();
-        let remaining_by_name: HashMap<&str, &PropertyDef> = remaining
-            .iter()
-            .map(|definition| (definition.name.as_str(), *definition))
-            .collect();
-
         for (index, arg) in check.args.iter().enumerate() {
             match arg {
                 Arg::Named(name, expr) if name == "catalogId" => {
@@ -1348,16 +1332,15 @@ impl Scope<'_> {
                     message = Some(literal_string(expr, "message")?);
                 }
                 Arg::Named(name, expr) => {
-                    let definition =
-                        remaining_by_name
-                            .get(name.as_str())
-                            .copied()
-                            .ok_or_else(|| {
-                                ExpressError::validation(format!(
-                                    "function {} has no argument {name:?}",
-                                    function.name
-                                ))
-                            })?;
+                    let definition = function
+                        .arg(name)
+                        .filter(|definition| definition.name != "value")
+                        .ok_or_else(|| {
+                            ExpressError::validation(format!(
+                                "function {} has no argument {name:?}",
+                                function.name
+                            ))
+                        })?;
                     args.insert(
                         name.clone(),
                         self.compile_value(expr, definition.kind, "", name, None)?,
@@ -1456,8 +1439,9 @@ impl Scope<'_> {
         }
 
         let condition = if let Some(call) = custom_condition {
+            let function = self.resolve_function(&call)?;
             Value::Object(
-                self.compile_function_call(&call.clone(), &self.resolve_function(&call)?)?
+                self.compile_function_call(&call, function)?
                     .to_value()
                     .as_object()
                     .cloned()

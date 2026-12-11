@@ -356,60 +356,48 @@ impl ExpressStream {
                 }));
 
         let mut new_messages = Vec::new();
-        let mut fresh = Vec::new();
         let mut saw_create = false;
         let mut tail_index = 0usize;
-        for message in &compiled.messages {
+        for mut message in compiled.messages {
             if let Some(create) = &message.create_surface {
                 saw_create = true;
-                let components = create.components.clone().unwrap_or_default();
-                new_messages.push(message.clone());
-                for component in components {
-                    if let Some(id) = component.get("id").and_then(Value::as_str) {
-                        self.emitted_components.insert(id.to_string());
+                if let Some(components) = &create.components {
+                    for component in components {
+                        if let Some(id) = component.get("id").and_then(Value::as_str) {
+                            self.emitted_components.insert(id.to_string());
+                        }
                     }
                 }
                 if let Some(data) = &create.data_model {
                     collect_data_paths("", data, &mut self.emitted_data_paths);
                 }
-            } else if let Some(update) = &message.update_components {
+                new_messages.push(message);
+            } else if let Some(update) = message.update_components.as_mut() {
                 if initial_update_allowed {
-                    fresh.clear();
                     if self.surface_created {
-                        fresh.extend(
-                            update
-                                .components
-                                .iter()
-                                .filter(|component| {
-                                    component
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .map_or(true, |id| !self.emitted_components.contains(id))
-                                })
-                                .cloned(),
-                        );
-                    } else {
-                        fresh.extend_from_slice(&update.components);
+                        update.components.retain(|component| {
+                            component
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map_or(true, |id| !self.emitted_components.contains(id))
+                        });
                     }
-                    if !fresh.is_empty() {
-                        for component in &fresh {
+                    if !update.components.is_empty() {
+                        for component in &update.components {
                             if let Some(id) = component.get("id").and_then(Value::as_str) {
                                 self.emitted_components.insert(id.to_string());
                             }
                         }
-                        let mut clone = message.clone();
-                        if let Some(update) = clone.update_components.as_mut() {
-                            update.components = std::mem::take(&mut fresh);
-                        }
-                        new_messages.push(clone);
+                        new_messages.push(message);
                     }
                 }
             } else if let Some(update) = &message.update_data_model {
                 if initial_update_allowed {
-                    let path = update.path.clone().unwrap_or_else(|| "/".to_string());
-                    if self.emitted_data_paths.get(&path) != Some(&update.value) {
-                        self.emitted_data_paths.insert(path, update.value.clone());
-                        new_messages.push(message.clone());
+                    let path = update.path.as_deref().unwrap_or("/");
+                    if self.emitted_data_paths.get(path) != Some(&update.value) {
+                        self.emitted_data_paths
+                            .insert(path.to_string(), update.value.clone());
+                        new_messages.push(message);
                     }
                 }
             } else if (message.delete_surface.is_some() || message.call_renderer_function.is_some())
@@ -417,7 +405,7 @@ impl ExpressStream {
             {
                 tail_index += 1;
                 if tail_index > self.emitted_tails {
-                    new_messages.push(message.clone());
+                    new_messages.push(message);
                 }
             }
         }

@@ -110,13 +110,11 @@ pub fn negotiate_catalog_v10(
     client_supported_ids: &[String],
     provider: &dyn CatalogProviderV10,
 ) -> Result<NegotiationResult, A2uiError> {
-    let server_ids: Vec<String> = provider
-        .available_catalogs()
+    let available = provider.available_catalogs();
+    let server_id_set: std::collections::HashSet<&str> = available
         .iter()
-        .map(|catalog| catalog.catalog_id.as_str().to_string())
+        .map(|catalog| catalog.catalog_id.as_str())
         .collect();
-    let server_id_set: std::collections::HashSet<&str> =
-        server_ids.iter().map(String::as_str).collect();
     for client_id in client_supported_ids {
         if server_id_set.contains(client_id.as_str()) {
             return Ok(NegotiationResult {
@@ -126,6 +124,10 @@ pub fn negotiate_catalog_v10(
             });
         }
     }
+    let server_ids: Vec<&str> = available
+        .iter()
+        .map(|catalog| catalog.catalog_id.as_str())
+        .collect();
     Err(A2uiError::NegotiationFailed(format!(
         "no compatible v1.0 catalog found. Renderer supports: {:?}, agent has: {:?}",
         client_supported_ids, server_ids
