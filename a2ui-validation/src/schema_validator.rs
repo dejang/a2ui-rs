@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// A structured validation error matching the A2UI `VALIDATION_FAILED` format.
@@ -16,6 +18,19 @@ pub struct ValidationError {
     /// A short description of why validation failed.
     pub message: String,
 }
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = if self.path.is_empty() {
+            "/"
+        } else {
+            self.path.as_str()
+        };
+        write!(f, "[{}] {}: {}", self.code, path, self.message)
+    }
+}
+
+impl std::error::Error for ValidationError {}
 
 /// A reusable JSON Schema validator that holds a compiled schema.
 pub struct SchemaValidator {
@@ -169,5 +184,33 @@ mod tests {
 
         let invalid = json!({"version": "1.0", "unexpected": true});
         assert!(validate(&schema, &invalid, "s1").is_err());
+    }
+
+    #[test]
+    fn test_validation_error_display_with_path() {
+        let err = ValidationError {
+            code: "VALIDATION_FAILED".to_string(),
+            surface_id: "s1".to_string(),
+            path: "/components/6/trigger".to_string(),
+            message: "\"submit\" is not valid".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "[VALIDATION_FAILED] /components/6/trigger: \"submit\" is not valid"
+        );
+    }
+
+    #[test]
+    fn test_validation_error_display_empty_path_defaults_to_root() {
+        let err = ValidationError {
+            code: "VALIDATION_FAILED".to_string(),
+            surface_id: "s1".to_string(),
+            path: String::new(),
+            message: "\"name\" is a required property".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "[VALIDATION_FAILED] /: \"name\" is a required property"
+        );
     }
 }
