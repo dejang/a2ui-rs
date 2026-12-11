@@ -1,231 +1,21 @@
-//! Find Express payloads in a model response, and stream them incrementally.
-
-use super::ast::Program;
-use super::catalog::CatalogSet;
-use super::compile::{compile, CompileOptions};
-use super::error::ExpressError;
-use super::macros::MacroRegistry;
-use super::parser::parse;
-
 use serde_json::Value;
 
 use a2ui_types::v10::agent_to_renderer::AgentToRendererMessage;
 
-const OPEN: &str = "<a2ui>";
-const CLOSE: &str = "</a2ui>";
+use super::super::ast::Program;
+use super::super::catalog::CatalogSet;
+use super::super::compile::CompileOptions;
+use super::super::error::ExpressError;
+use super::super::macros::MacroRegistry;
+use super::super::parser::parse;
+use super::SentinelTags;
 
-/// One part of a model response: prose or a raw Express payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Part {
-    Text(String),
-    Payload(String),
-}
-
-/// A parsed model response.
-#[derive(Debug, Clone)]
-pub struct ParsedResponse {
-    pub parts: Vec<Part>,
-    pub messages: Vec<AgentToRendererMessage>,
-}
-
-/// Tokenize a response into text and raw Express payloads.
-pub fn unwrap_response(response: &str) -> Vec<Part> {
-    ResponseUnwrapper::new(response).into_parts()
-}
-
-struct ResponseUnwrapper<'a> {
-    rest: &'a str,
-    parts: Vec<Part>,
-}
-
-impl<'a> ResponseUnwrapper<'a> {
-    fn new(response: &'a str) -> Self {
-        Self {
-            rest: response,
-            parts: Vec::new(),
-        }
-    }
-
-    fn into_parts(mut self) -> Vec<Part> {
-        loop {
-            if let Some((open_start, open_end)) = find_open_tag(self.rest) {
-                self.push_text(&self.rest[..open_start]);
-                let after_open = &self.rest[open_end..];
-                if let Some(close) = find_close_tag(after_open) {
-                    self.push_payload(&after_open[..close]);
-                    self.rest = &after_open[close + CLOSE.len()..];
-                    continue;
-                }
-                self.push_payload(after_open);
-                break;
-            }
-
-            if let Some((start, close)) = self.find_bare_payload() {
-                self.push_text(&self.rest[..start]);
-                self.push_payload(&self.rest[start..close]);
-                self.rest = &self.rest[close + CLOSE.len()..];
-                continue;
-            }
-
-            self.push_text(self.rest);
-            break;
-        }
-        self.parts
-    }
-
-    fn find_bare_payload(&self) -> Option<(usize, usize)> {
-        let mut offset = 0usize;
-        for line in self.rest.split_inclusive('\n') {
-            let end = offset + line.len();
-            if self.starts_express_statement(offset, end) {
-                if let Some(close) = find_close_tag(&self.rest[offset..]) {
-                    return Some((offset, offset + close));
-                }
-            }
-            offset = end;
-        }
-        None
-    }
-
-    fn starts_express_statement(&self, start: usize, end: usize) -> bool {
-        let line = self.rest[start..end].trim_start();
-        if line.starts_with("surface(")
-            || line.starts_with("deleteSurface(")
-            || line.starts_with("```a2ui")
-            || line.starts_with('$')
-        {
-            return true;
-        }
-        let mut chars = line.chars();
-        let Some(first) = chars.next() else {
-            return false;
-        };
-        if !(first == '_' || first.is_alphabetic()) {
-            return false;
-        }
-        let rest = chars.as_str();
-        if let Some(index) = rest.find('=') {
-            let before = rest[..index].trim();
-            return !before.is_empty()
-                && before
-                    .chars()
-                    .all(|character| character == '_' || character.is_alphanumeric());
-        }
-        false
-    }
-
-    fn push_payload(&mut self, payload: &str) {
-        let mut payload = payload.trim();
-        if let Some(rest) = payload.strip_prefix("```a2ui") {
-            payload = rest.trim_start_matches(['\r', '\n']).trim_start();
-        } else if let Some(rest) = payload.strip_prefix("```") {
-            payload = rest.trim_start_matches(['\r', '\n']).trim_start();
-        }
-        if let Some(rest) = payload.strip_suffix("```") {
-            payload = rest.trim_end();
-        }
-        self.parts.push(Part::Payload(
-            payload.trim().trim_matches('`').trim().to_string(),
-        ));
-    }
-
-    fn push_text(&mut self, text: &str) {
-        let trimmed = text.trim();
-        let trimmed = trimmed.trim_matches('`').trim();
-        if !trimmed.is_empty() {
-            self.parts.push(Part::Text(trimmed.to_string()));
-        }
-    }
-}
-
-fn find_open_tag(text: &str) -> Option<(usize, usize)> {
-    let mut from = 0usize;
-    while let Some(offset) = text[from..].find("<a2ui") {
-        let start = from + offset;
-        if text[start..].starts_with("</a2ui") {
-            from = start + 1;
-            continue;
-        }
-        if let Some(end) = text[start..].find('>') {
-            return Some((start, start + end + 1));
-        }
-        return None;
-    }
-    None
-}
-
-/// Write parts back out as a model would emit them.
-pub fn wrap_response(parts: &[Part]) -> String {
-    let mut output = String::new();
-    for part in parts {
-        match part {
-            Part::Text(text) => {
-                let text = text.trim();
-                if text.is_empty() {
-                    continue;
-                }
-                if !output.is_empty() && !output.ends_with('\n') {
-                    output.push('\n');
-                }
-                output.push_str(text);
-            }
-            Part::Payload(payload) => {
-                if !output.is_empty() && !output.ends_with('\n') {
-                    output.push('\n');
-                }
-                output.push_str(OPEN);
-                output.push('\n');
-                output.push_str(payload.trim());
-                output.push('\n');
-                output.push_str(CLOSE);
-            }
-        }
-    }
-    output
-}
-
-/// Parse a whole response and compile every Express block.
-///
-/// With `wrapped: false`, a response that contains no sentinel tags is treated
-/// as one Express payload.
-pub fn parse_response(
-    response: &str,
-    catalogs: &CatalogSet,
-    macros: Option<&MacroRegistry>,
-    options: &CompileOptions,
-    wrapped: bool,
-) -> Result<ParsedResponse, ExpressError> {
-    let parts = unwrap_response(response);
-    let mut messages = Vec::new();
-    let mut saw_payload = false;
-    for part in &parts {
-        if let Part::Payload(payload) = part {
-            saw_payload = true;
-            let program = parse(payload)?;
-            messages.extend(compile(&program, catalogs, macros, options)?.messages);
-        }
-    }
-    if !saw_payload && !wrapped {
-        let program = parse(response)?;
-        messages.extend(compile(&program, catalogs, macros, options)?.messages);
-    }
-    Ok(ParsedResponse { parts, messages })
-}
-
-/// Incremental framing events.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Text(String),
     Messages(Vec<AgentToRendererMessage>),
 }
 
-/// Caller-owned incremental response stream.
-///
-/// Prose is surfaced immediately (with a small hold-back so a split sentinel is
-/// not leaked). Inside a block, complete statements are compiled as they arrive:
-/// the first `root` statement emits `createSurface` with the buffered pre-root
-/// statements, and later statements emit `updateComponents` / `updateDataModel`
-/// deltas.
 pub struct ExpressStream {
     buffer: String,
     in_block: bool,
@@ -237,6 +27,7 @@ pub struct ExpressStream {
     catalogs: CatalogSet,
     macros: Option<MacroRegistry>,
     options: CompileOptions,
+    tags: SentinelTags,
 }
 
 impl ExpressStream {
@@ -256,16 +47,21 @@ impl ExpressStream {
             catalogs,
             macros,
             options,
+            tags: SentinelTags::default(),
         }
     }
 
-    /// Feed one chunk and return the events it completes.
+    pub fn with_tags(mut self, tags: SentinelTags) -> Self {
+        self.tags = tags;
+        self
+    }
+
     pub fn feed(&mut self, chunk: &str) -> Result<Vec<StreamEvent>, ExpressError> {
         self.buffer.push_str(chunk);
         let mut events = Vec::new();
         loop {
             if !self.in_block {
-                if let Some((open, open_end)) = find_open_tag(&self.buffer) {
+                if let Some((open, open_end)) = self.tags.find_open(&self.buffer) {
                     self.emit_text(&mut events, &self.buffer[..open]);
                     self.buffer.drain(..open_end);
                     self.in_block = true;
@@ -276,7 +72,7 @@ impl ExpressStream {
                     self.emitted_tails = 0;
                     continue;
                 }
-                let hold = OPEN.len().saturating_sub(1);
+                let hold = self.tags.hold_back_len();
                 if self.buffer.chars().count() > hold {
                     let cut = self
                         .buffer
@@ -290,9 +86,9 @@ impl ExpressStream {
                 break;
             }
 
-            if let Some(close) = find_close_tag(&self.buffer) {
+            if let Some(close) = self.tags.find_close(&self.buffer) {
                 let rest = self.buffer[..close].to_string();
-                self.buffer.drain(..close + CLOSE.len());
+                self.buffer.drain(..close + self.tags.close_len());
                 self.block_text.push_str(&rest);
                 self.flush_delta(&mut events, true)?;
                 self.in_block = false;
@@ -309,12 +105,11 @@ impl ExpressStream {
         Ok(events)
     }
 
-    /// Finish the stream, flushing any remaining prose or payload.
     pub fn finish(&mut self) -> Result<Vec<StreamEvent>, ExpressError> {
         let mut events = Vec::new();
         if self.in_block {
             let rest = std::mem::take(&mut self.buffer);
-            if let Some(close) = find_close_tag(&rest) {
+            if let Some(close) = self.tags.find_close(&rest) {
                 self.block_text.push_str(&rest[..close]);
             } else {
                 self.block_text.push_str(&rest);
@@ -339,7 +134,7 @@ impl ExpressStream {
         let program: Program = parse(&self.block_text)?;
         let mut options = self.options.clone();
         options.update = Some(self.surface_created);
-        let compiled = compile(&program, &self.catalogs, self.macros.as_ref(), &options)?;
+        let compiled = options.compile(&program, &self.catalogs, self.macros.as_ref())?;
 
         let has_root = program.has_root();
         let explicit_update = program.updates_surface();
@@ -525,99 +320,6 @@ impl ExpressStream {
     }
 }
 
-/// Find `</a2ui>` outside strings and comments.
-fn find_close_tag(text: &str) -> Option<usize> {
-    let mut chars = text.char_indices();
-    let mut in_string = false;
-    let mut raw_string = false;
-    let mut triple = false;
-    let mut quote = '\0';
-    let mut line_comment = false;
-    let mut block_comment = false;
-    let mut previous = '\0';
-
-    while let Some((offset, character)) = chars.next() {
-        if line_comment {
-            if text[offset..].starts_with(CLOSE) {
-                return Some(offset);
-            }
-            if character == '\n' {
-                line_comment = false;
-            }
-            previous = character;
-            continue;
-        }
-        if block_comment {
-            if previous == '*' && character == '/' {
-                block_comment = false;
-            }
-            previous = character;
-            continue;
-        }
-        if in_string {
-            if triple {
-                if text[offset..].starts_with("\"\"\"") {
-                    in_string = false;
-                    triple = false;
-                    chars.next();
-                    chars.next();
-                    previous = '"';
-                    continue;
-                }
-            } else if !raw_string && character == '\\' {
-                chars.next();
-                previous = '\0';
-                continue;
-            } else if character == quote {
-                in_string = false;
-            }
-            previous = character;
-            continue;
-        }
-
-        if text[offset..].starts_with(CLOSE) {
-            return Some(offset);
-        }
-        match character {
-            '"' => {
-                in_string = true;
-                quote = '"';
-                triple = text[offset..].starts_with("\"\"\"");
-                raw_string = previous == 'r';
-                previous = '"';
-                continue;
-            }
-            '\'' => {
-                in_string = true;
-                quote = '\'';
-                raw_string = false;
-                triple = false;
-                previous = '\'';
-                continue;
-            }
-            '#' => line_comment = true,
-            '-' if previous == '-' => line_comment = true,
-            '/' => {
-                if text[offset..].starts_with("//") {
-                    line_comment = true;
-                    chars.next();
-                    previous = '\0';
-                    continue;
-                }
-                if text[offset..].starts_with("/*") {
-                    block_comment = true;
-                    chars.next();
-                    previous = '\0';
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        previous = character;
-    }
-    None
-}
-
 fn collect_data_paths(
     prefix: &str,
     value: &Value,
@@ -647,8 +349,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn catalogs() -> CatalogSet {
-        CatalogSet::from_json([json!({
+    #[test]
+    fn stream_splits_prose_and_payload() {
+        let catalogs = CatalogSet::from_json([json!({
             "catalogId": "c",
             "protocolVersion": "1.0",
             "components": {
@@ -662,46 +365,8 @@ mod tests {
                 }
             }
         })])
-        .unwrap()
-    }
-
-    #[test]
-    fn unwraps_text_and_payloads() {
-        let parts = unwrap_response("Hello\n<a2ui>\nroot = Text(\"Hi\")\n</a2ui>\nBye");
-        assert_eq!(
-            parts,
-            vec![
-                Part::Text("Hello".to_string()),
-                Part::Payload("root = Text(\"Hi\")".to_string()),
-                Part::Text("Bye".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn close_tag_inside_strings_and_comments_is_not_a_boundary() {
-        let parts =
-            unwrap_response("<a2ui>\n/* </a2ui> */\nroot = Text(\"Literal </a2ui>\")\n</a2ui>");
-        assert_eq!(parts.len(), 1);
-        assert!(matches!(&parts[0], Part::Payload(payload) if payload.contains("Literal </a2ui>")));
-    }
-
-    #[test]
-    fn parses_response_into_messages() {
-        let parsed = parse_response(
-            "<a2ui>root = Text(\"Hi\")</a2ui>",
-            &catalogs(),
-            None,
-            &CompileOptions::default(),
-            true,
-        )
         .unwrap();
-        assert_eq!(parsed.messages.len(), 1);
-    }
-
-    #[test]
-    fn stream_splits_prose_and_payload() {
-        let mut stream = ExpressStream::new(catalogs(), None, CompileOptions::default());
+        let mut stream = ExpressStream::new(catalogs, None, CompileOptions::default());
         let mut events = stream.feed("Hello <a2ui>root = Text(\"Hi\")").unwrap();
         events.extend(stream.feed("</a2ui> Bye").unwrap());
         events.extend(stream.finish().unwrap());

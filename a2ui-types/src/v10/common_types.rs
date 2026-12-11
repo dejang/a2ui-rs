@@ -37,6 +37,30 @@ pub struct FunctionCall {
     pub args: Option<serde_json::Value>,
 }
 
+impl FunctionCall {
+    pub fn with_default_catalog_id(mut self, catalog_id: &str) -> Self {
+        if self.catalog_id.is_none() {
+            self.catalog_id = Some(catalog_id.to_string());
+        }
+        self
+    }
+
+    pub fn into_json_value(self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        map.insert("@call".to_string(), serde_json::Value::String(self.call));
+        if let Some(catalog_id) = self.catalog_id {
+            map.insert(
+                "catalogId".to_string(),
+                serde_json::Value::String(catalog_id),
+            );
+        }
+        if let Some(args) = self.args {
+            map.insert("args".to_string(), args);
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic value types
 // ---------------------------------------------------------------------------

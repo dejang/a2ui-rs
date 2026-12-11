@@ -365,7 +365,7 @@ references are never fetched over the network.
 A2A `DataPart` envelope:
 
 ```rust
-use a2ui_types::v10::a2a::{AgentToRendererList, A2aDataPart, A2UI_MIME_TYPE};
+use a2ui_types::v10::a2a::{AgentToRendererList, A2aDataPart};
 
 let list = AgentToRendererList::new(messages);
 let wrapped = list.clone().into_wrapper(); // {"messages": [...]}
