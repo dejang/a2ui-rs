@@ -356,57 +356,72 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_auto_detect_v09() {
-        let raw = serde_json::to_vec(&json!({
-            "version": "v0.9",
-            "action": {
-                "name": "click",
-                "surfaceId": "s1",
-                "sourceComponentId": "c1",
-                "timestamp": "2025-01-01T00:00:00Z",
-                "context": {}
+    fn test_parse_client_message_auto_detects_versions() {
+        let accepted = [
+            ("v0.9", SpecVersion::V0_9),
+            ("v0.9.1", SpecVersion::V0_9_1),
+            ("1.0", SpecVersion::V1_0),
+        ];
+        for (wire_version, expected_spec) in accepted {
+            let raw = serde_json::to_vec(&json!({
+                "version": wire_version,
+                "action": {
+                    "name": "click",
+                    "surfaceId": "s1",
+                    "sourceComponentId": "c1",
+                    "timestamp": "2025-01-01T00:00:00Z",
+                    "context": {}
+                }
+            }))
+            .unwrap();
+
+            let parsed = parse_client_message_auto(&raw).unwrap();
+            assert_eq!(parsed.spec_version(), expected_spec);
+            match (&parsed, expected_spec) {
+                (ParsedClientMessage::V09(msg), SpecVersion::V0_9 | SpecVersion::V0_9_1) => {
+                    assert_eq!(msg.action.as_ref().unwrap().name, "click");
+                }
+                (ParsedClientMessage::V10(msg), SpecVersion::V1_0) => {
+                    assert_eq!(msg.action.as_ref().unwrap().name, "click");
+                }
+                _ => panic!("unexpected parsed variant for version {wire_version}"),
             }
-        }))
-        .unwrap();
+        }
 
-        let result = parse_client_message_auto(&raw).unwrap();
-        assert_eq!(result.spec_version(), SpecVersion::V0_9);
-    }
-
-    #[test]
-    fn test_parse_auto_detect_v09_1() {
-        let raw = serde_json::to_vec(&json!({
-            "version": "v0.9.1",
-            "action": {
-                "name": "click",
-                "surfaceId": "s1",
-                "sourceComponentId": "c1",
-                "timestamp": "2025-01-01T00:00:00Z",
-                "context": {}
-            }
-        }))
-        .unwrap();
-
-        let result = parse_client_message_auto(&raw).unwrap();
-        assert_eq!(result.spec_version(), SpecVersion::V0_9_1);
-    }
-
-    #[test]
-    fn test_parse_auto_detect_unknown_version() {
-        let raw = serde_json::to_vec(&json!({
-            "version": "v9.99",
-            "action": {
-                "name": "click",
-                "surfaceId": "s1",
-                "sourceComponentId": "c1",
-                "timestamp": "2025-01-01T00:00:00Z",
-                "context": {}
-            }
-        }))
-        .unwrap();
-
-        let result = parse_client_message_auto(&raw);
-        assert!(result.is_err());
+        for rejected_payload in [
+            json!({
+                "version": "v1.0",
+                "action": {
+                    "name": "click",
+                    "surfaceId": "s1",
+                    "sourceComponentId": "c1",
+                    "timestamp": "2025-01-01T00:00:00Z",
+                    "context": {}
+                }
+            }),
+            json!({
+                "version": "v9.99",
+                "action": {
+                    "name": "click",
+                    "surfaceId": "s1",
+                    "sourceComponentId": "c1",
+                    "timestamp": "2025-01-01T00:00:00Z",
+                    "context": {}
+                }
+            }),
+            json!({
+                "action": {
+                    "name": "click",
+                    "surfaceId": "s1",
+                    "sourceComponentId": "c1",
+                    "timestamp": "2025-01-01T00:00:00Z",
+                    "context": {}
+                }
+            }),
+        ] {
+            let raw = serde_json::to_vec(&rejected_payload).unwrap();
+            assert!(parse_client_message_auto(&raw).is_err());
+        }
     }
 
     #[test]
@@ -464,32 +479,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_auto_detect_v10() {
-        let raw = serde_json::to_vec(&json!({
-            "version": "1.0",
-            "action": {
-                "name": "click",
-                "surfaceId": "s1",
-                "sourceComponentId": "c1",
-                "timestamp": "2025-01-01T00:00:00Z",
-                "context": {}
-            }
-        }))
-        .unwrap();
-
-        let result = parse_client_message_auto(&raw).unwrap();
-        assert_eq!(result.spec_version(), SpecVersion::V1_0);
-
-        match result {
-            ParsedClientMessage::V10(msg) => {
-                let action = msg.action.unwrap();
-                assert_eq!(action.name, "click");
-            }
-            _ => panic!("expected v1.0 message"),
-        }
-    }
-
-    #[test]
     fn test_parse_v10_call_agent_function() {
         let raw = serde_json::to_vec(&json!({
             "version": "1.0",
@@ -513,7 +502,7 @@ mod tests {
 
     #[test]
     fn test_serialize_v10() {
-        let msg = a2ui_types::v10::agent_to_renderer::AgentToRendererMessage {
+        let mut msg = a2ui_types::v10::agent_to_renderer::AgentToRendererMessage {
             version: "1.0".to_string(),
             create_surface: Some(a2ui_types::v10::agent_to_renderer::CreateSurface {
                 surface_id: "s1".into(),
@@ -534,5 +523,11 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["version"], "1.0");
         assert!(value.get("createSurface").is_some());
+
+        msg.version = "v1.0".to_string();
+        assert!(matches!(
+            serialize_message_v10(&msg),
+            Err(A2uiError::Other(_))
+        ));
     }
 }

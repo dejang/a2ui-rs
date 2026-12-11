@@ -181,3 +181,119 @@ impl AgentToRendererMessage {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::v10::common_types::FunctionError;
+    #[test]
+    fn validate_shape_enforces_envelope_and_payload_invariants() {
+        let empty = AgentToRendererMessage {
+            version: "1.0".to_string(),
+            create_surface: None,
+            update_components: None,
+            update_data_model: None,
+            delete_surface: None,
+            call_renderer_function: None,
+            agent_function_response: None,
+        };
+        assert_eq!(empty.payload_count(), 0);
+        assert!(empty.validate_shape().is_err());
+
+        let mut valid_create = empty.clone();
+        valid_create.create_surface = Some(CreateSurface {
+            surface_id: "s1".into(),
+            catalog_id: Some("https://example.com/catalog.json".to_string()),
+            send_data_model: None,
+            components: None,
+            data_model: None,
+            metadata: None,
+        });
+        assert_eq!(valid_create.payload_count(), 1);
+        assert!(valid_create.validate_shape().is_ok());
+
+        let mut draft_version = valid_create.clone();
+        draft_version.version = "v1.0".to_string();
+        let version_err = draft_version.validate_shape().unwrap_err();
+        assert!(version_err.contains("1.0"));
+
+        let mut multiple_payloads = valid_create;
+        multiple_payloads.delete_surface = Some(DeleteSurface {
+            surface_id: "s1".into(),
+        });
+        assert_eq!(multiple_payloads.payload_count(), 2);
+        assert!(multiple_payloads.validate_shape().is_err());
+
+        let mut call_msg = empty.clone();
+        call_msg.call_renderer_function = Some(CallRendererFunction {
+            surface_id: Some("s1".into()),
+            function_call_id: "call_1".to_string(),
+            call_function: FunctionCall {
+                call: "openUrl".to_string(),
+                catalog_id: None,
+                args: None,
+            },
+        });
+        assert!(call_msg.validate_shape().is_err());
+        call_msg
+            .call_renderer_function
+            .as_mut()
+            .unwrap()
+            .call_function
+            .catalog_id = Some("https://example.com/catalog.json".to_string());
+        assert!(call_msg.validate_shape().is_ok());
+
+        let mut response_msg = empty;
+        response_msg.agent_function_response = Some(FunctionResponse {
+            function_call_id: "fc_1".to_string(),
+            value: Some(Value::Null),
+            error: None,
+        });
+        assert!(response_msg.validate_shape().is_ok());
+
+        response_msg.agent_function_response = Some(FunctionResponse {
+            function_call_id: "fc_1".to_string(),
+            value: Some(json!(1)),
+            error: Some(FunctionError {
+                code: "ERR".to_string(),
+                message: "conflict".to_string(),
+            }),
+        });
+        assert!(response_msg.validate_shape().is_err());
+
+        response_msg.agent_function_response = Some(FunctionResponse {
+            function_call_id: "fc_1".to_string(),
+            value: None,
+            error: None,
+        });
+        assert!(response_msg.validate_shape().is_err());
+    }
+
+    #[test]
+    fn wire_json_uses_camel_case_and_rejects_unknown_fields() {
+        let msg = AgentToRendererMessage {
+            version: "1.0".to_string(),
+            create_surface: None,
+            update_components: None,
+            update_data_model: None,
+            delete_surface: Some(DeleteSurface {
+                surface_id: "s1".into(),
+            }),
+            call_renderer_function: None,
+            agent_function_response: None,
+        };
+
+        let wire = serde_json::to_string(&msg).unwrap();
+        assert!(wire.contains("\"deleteSurface\""));
+        assert!(!wire.contains("createSurface"));
+        let parsed: AgentToRendererMessage = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed, msg);
+
+        let unknown = serde_json::from_str::<AgentToRendererMessage>(
+            r#"{"version":"1.0","deleteSurface":{"surfaceId":"s1"},"extra":true}"#,
+        );
+        assert!(unknown.is_err());
+    }
+}
