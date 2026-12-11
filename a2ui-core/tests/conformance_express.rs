@@ -25,6 +25,8 @@ mod tests {
         let mut ran = 0usize;
         let mut skipped = 0usize;
         let mut failures = Vec::new();
+        let mut catalog_args: Vec<&Yaml> = Vec::new();
+        let mut catalog_values = Vec::new();
 
         for case in &cases {
             let name = get(case, "name").and_then(as_str).unwrap_or("<unnamed>");
@@ -37,22 +39,23 @@ mod tests {
                 skipped += 1;
                 continue;
             }
-            let catalog_args: Vec<&Yaml> = if let Some(list) = get(args, "catalogs") {
-                list.as_sequence()
-                    .map(|items| items.iter().collect())
-                    .unwrap_or_default()
+            catalog_args.clear();
+            if let Some(list) = get(args, "catalogs") {
+                if let Some(items) = list.as_sequence() {
+                    catalog_args.extend(items.iter());
+                }
             } else if let Some(catalog) = get(args, "catalog") {
-                vec![catalog]
+                catalog_args.push(catalog);
             } else {
                 skipped += 1;
                 continue;
-            };
+            }
             let Some(input) = get(case, "input").and_then(as_str) else {
                 skipped += 1;
                 continue;
             };
 
-            let mut catalog_values = Vec::new();
+            catalog_values.clear();
             let mut missing = false;
             for catalog_arg in &catalog_args {
                 match catalog_arg {
@@ -80,7 +83,7 @@ mod tests {
                 skipped += 1;
                 continue;
             }
-            let catalogs = match CatalogSet::from_json(catalog_values) {
+            let catalogs = match CatalogSet::from_json(std::mem::take(&mut catalog_values)) {
                 Ok(catalogs) => catalogs,
                 Err(_) => {
                     skipped += 1;

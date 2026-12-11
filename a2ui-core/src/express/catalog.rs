@@ -86,6 +86,7 @@ pub struct FunctionDef {
     pub catalog_id: String,
     pub description: Option<String>,
     pub args: Vec<PropertyDef>,
+    arg_indices: HashMap<String, usize>,
     pub required: BTreeSet<String>,
     pub return_type: Option<String>,
     pub allowed_callers: Option<String>,
@@ -97,6 +98,11 @@ impl FunctionDef {
         format_signature(&self.name, &self.args)
     }
 
+    pub fn arg(&self, name: &str) -> Option<&PropertyDef> {
+        self.arg_indices
+            .get(name)
+            .and_then(|&index| self.args.get(index))
+    }
     fn from_schema(catalog_id: &str, name: &str, schema: &Value) -> Self {
         let args_schema = schema
             .get("properties")
@@ -114,11 +120,13 @@ impl FunctionDef {
             .unwrap_or_default();
 
         let mut args = Vec::new();
+        let mut arg_indices = HashMap::new();
         if let Some(map) = args_schema
             .and_then(|args| args.get("properties"))
             .and_then(Value::as_object)
         {
             for (arg_name, arg_schema) in map {
+                arg_indices.insert(arg_name.clone(), args.len());
                 args.push(PropertyDef {
                     name: arg_name.clone(),
                     kind: property_kind(arg_schema),
@@ -136,6 +144,7 @@ impl FunctionDef {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             args,
+            arg_indices,
             required,
             return_type: schema
                 .get("returnType")

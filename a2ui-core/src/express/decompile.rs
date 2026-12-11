@@ -21,17 +21,15 @@ pub fn decompile(
     for message in messages {
         if let Some(create) = &message.create_surface {
             let names = var_names(create.components.as_deref().unwrap_or_default());
-            let mut block = Vec::new();
             if create.surface_id.as_str() != "default_surface" {
-                block.push(format!("surface({})", quote(create.surface_id.as_str())));
+                lines.push(format!("surface({})", quote(create.surface_id.as_str())));
             }
             for component in create.components.as_deref().unwrap_or_default() {
-                block.push(component_line(component, catalogs, &names)?);
+                lines.push(component_line(component, catalogs, &names)?);
             }
             if let Some(data_model) = &create.data_model {
-                flatten_data_model("", data_model, &mut block);
+                flatten_data_model("", data_model, &mut lines);
             }
-            lines.extend(block);
         } else if let Some(update) = &message.update_components {
             let names = var_names(&update.components);
             for component in &update.components {
@@ -51,20 +49,20 @@ pub fn decompile(
                 quote(delete.surface_id.as_str())
             ));
         } else if let Some(call) = &message.call_renderer_function {
-            let name = &call.call_function.call;
-            let args = call
-                .call_function
-                .args
-                .as_ref()
-                .and_then(Value::as_object)
-                .map(|args| {
-                    args.iter()
-                        .map(|(key, value)| format!("{key}={}", value_expr(value, &HashMap::new())))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            lines.push(format!("{name}({args})"));
+            let mut line = format!("{}(", call.call_function.call);
+            let empty = HashMap::new();
+            if let Some(args) = call.call_function.args.as_ref().and_then(Value::as_object) {
+                for (index, (key, value)) in args.iter().enumerate() {
+                    if index > 0 {
+                        line.push_str(", ");
+                    }
+                    line.push_str(key);
+                    line.push('=');
+                    line.push_str(&value_expr(value, &empty));
+                }
+            }
+            line.push(')');
+            lines.push(line);
         }
     }
     Ok(lines.join("\n"))
@@ -134,14 +132,17 @@ fn value_expr(value: &Value, names: &HashMap<String, String>) -> String {
         Value::Number(number) => number.to_string(),
         Value::Bool(value) => value.to_string(),
         Value::Null => "null".to_string(),
-        Value::Array(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(|item| value_expr(item, names))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Value::Array(items) => {
+            let mut out = String::from("[");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&value_expr(item, names));
+            }
+            out.push(']');
+            out
+        }
         Value::Object(map) => {
             if let Some(path) = map.get("@path").and_then(Value::as_str) {
                 return format!(
@@ -154,17 +155,19 @@ fn value_expr(value: &Value, names: &HashMap<String, String>) -> String {
                 );
             }
             if let Some(call) = map.get("@call").and_then(Value::as_str) {
-                let args = map
-                    .get("args")
-                    .and_then(Value::as_object)
-                    .map(|args| {
-                        args.iter()
-                            .map(|(key, value)| format!("{key}={}", value_expr(value, names)))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                return format!("{call}({args})");
+                let mut out = format!("{call}(");
+                if let Some(args) = map.get("args").and_then(Value::as_object) {
+                    for (index, (key, value)) in args.iter().enumerate() {
+                        if index > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(key);
+                        out.push('=');
+                        out.push_str(&value_expr(value, names));
+                    }
+                }
+                out.push(')');
+                return out;
             }
             if let Some(event) = map.get("event") {
                 let name = event
@@ -192,20 +195,21 @@ fn value_expr(value: &Value, names: &HashMap<String, String>) -> String {
                         .unwrap_or_else(|| component_id.to_string())
                 );
             }
-            format!(
-                "{{{}}}",
-                map.iter()
-                    .map(|(key, value)| {
-                        let key = if is_ident(key) {
-                            key.clone()
-                        } else {
-                            quote(key)
-                        };
-                        format!("{key}: {}", value_expr(value, names))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            let mut out = String::from("{");
+            for (index, (key, value)) in map.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                if is_ident(key) {
+                    out.push_str(key);
+                } else {
+                    out.push_str(&quote(key));
+                }
+                out.push_str(": ");
+                out.push_str(&value_expr(value, names));
+            }
+            out.push('}');
+            out
         }
     }
 }

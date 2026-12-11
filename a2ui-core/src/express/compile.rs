@@ -84,7 +84,7 @@ pub fn compile(
                 let prefix = Program {
                     statements: program.statements[start..position].to_vec(),
                 };
-                let block = compile(&prefix, catalogs, macros, options)?;
+                let block = options.compile_single(&prefix, catalogs, macros)?;
                 if first_surface.is_none() {
                     first_surface = Some(block.surface_id.clone());
                 }
@@ -94,7 +94,7 @@ pub fn compile(
             let group_program = Program {
                 statements: program.statements[position..end].to_vec(),
             };
-            let block = compile(&group_program, catalogs, macros, options)?;
+            let block = options.compile_single(&group_program, catalogs, macros)?;
             if first_surface.is_none() {
                 first_surface = Some(block.surface_id.clone());
             }
@@ -109,313 +109,315 @@ pub fn compile(
             data_model: Value::Object(Map::new()),
         });
     }
+    options.compile_single(program, catalogs, macros)
+}
 
-    let mut surface_stmt: Option<(String, Vec<Arg>)> = None;
-    let mut surface_extensions: Option<Expr> = None;
-    let mut update = options.update.unwrap_or(false);
-    let mut send_data_model = options.send_data_model;
-    let mut selected_catalog = options.surface_catalog_id.clone();
+impl CompileOptions {
+    fn compile_single(
+        &self,
+        program: &Program,
+        catalogs: &CatalogSet,
+        macros: Option<&MacroRegistry>,
+    ) -> Result<CompiledBlock, ExpressError> {
+        let mut surface_stmt: Option<(String, Vec<Arg>)> = None;
+        let mut surface_extensions: Option<Expr> = None;
+        let mut update = self.update.unwrap_or(false);
+        let mut send_data_model = self.send_data_model;
+        let mut selected_catalog = self.surface_catalog_id.clone();
 
-    for statement in &program.statements {
-        if let Stmt::Surface {
-            surface_id, args, ..
-        } = statement
-        {
-            if surface_stmt.is_some() {
+        for statement in &program.statements {
+            if let Stmt::Surface {
+                surface_id, args, ..
+            } = statement
+            {
+                if surface_stmt.is_some() {
+                    return Err(ExpressError::validation(
+                        "a block may declare at most one surface(...) statement",
+                    ));
+                }
+                for arg in args.iter().skip(1) {
+                    match arg {
+                        Arg::Named(name, expr) if name == "update" => {
+                            update = matches!(expr.kind, ExprKind::Bool(true));
+                        }
+                        Arg::Named(name, expr) if name == "sendDataModel" => {
+                            send_data_model = Some(matches!(expr.kind, ExprKind::Bool(true)));
+                        }
+                        Arg::Named(name, expr) if name == "catalogId" => {
+                            selected_catalog = Some(literal_string(expr, "catalogId")?);
+                        }
+                        Arg::Named(name, expr) if name == "extensions" => {
+                            surface_extensions = Some(expr.clone());
+                        }
+                        Arg::Skipped => {}
+                        _ => {
+                            return Err(ExpressError::validation(format!(
+                                "unsupported surface(...) argument: {arg:?}"
+                            )))
+                        }
+                    }
+                }
+                surface_stmt = Some((surface_id.clone(), args.clone()));
+            }
+        }
+
+        let surface_id = surface_stmt
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .or_else(|| self.surface_id.clone())
+            .unwrap_or_else(|| "default_surface".to_string());
+
+        if let Some(selected) = &selected_catalog {
+            if catalogs.catalog(selected).is_none() {
+                return Err(ExpressError::validation(format!(
+                    "unknown surface catalogId {selected:?}"
+                )));
+            }
+        }
+        let surface_catalog_id = selected_catalog
+            .clone()
+            .or_else(|| catalogs.surface_default(selected_catalog.as_deref()));
+
+        let mut scope = Scope {
+            catalogs,
+            macros,
+            components: Vec::new(),
+            component_ids: HashMap::new(),
+            variables: HashMap::new(),
+            variable_cache: HashMap::new(),
+            resolving: HashSet::new(),
+            data_assignments: Vec::new(),
+            tails: Vec::new(),
+            surface_catalog_id: surface_catalog_id.clone(),
+            template_ids: program.template_ids(),
+            in_template: false,
+            seen_ids: HashSet::new(),
+            macro_error_policy: self.macro_error_policy,
+        };
+
+        let mut component_vars: Vec<(String, CallExpr)> = Vec::new();
+        for statement in &program.statements {
+            match statement {
+                Stmt::Surface { .. } => {}
+                Stmt::DeleteSurface { surface_id, .. } => {
+                    scope.tails.push(Tail::Delete(surface_id.clone()));
+                }
+                Stmt::Assign {
+                    target: AssignTarget::Path(path),
+                    value,
+                    ..
+                } => scope
+                    .data_assignments
+                    .push((normalize_path(path), value.clone())),
+                Stmt::Assign {
+                    target: AssignTarget::Variable(name),
+                    value,
+                    span,
+                } => {
+                    if let ExprKind::Call(call) = &value.kind {
+                        let is_component = scope.catalogs.has_component(&call.name)
+                            || scope
+                                .macros
+                                .is_some_and(|macros| macros.has_macro(&call.name));
+                        if is_component {
+                            if scope.component_ids.contains_key(name) {
+                                return Err(ExpressError::validation(format!(
+                                    "component variable {name:?} is assigned twice"
+                                ))
+                                .at("", (span.start, span.end)));
+                            }
+                            // Register first so forward references resolve.
+                            scope.component_ids.insert(name.clone(), name.clone());
+                            component_vars.push((name.clone(), call.clone()));
+                            continue;
+                        }
+                    }
+                    if scope.variables.contains_key(name) {
+                        return Err(ExpressError::validation(format!(
+                            "variable {name:?} is assigned twice"
+                        )));
+                    }
+                    validate_expression_names(value, scope.catalogs)?;
+                    scope.variables.insert(name.clone(), value.clone());
+                }
+                Stmt::Call { call, .. } => scope.tails.push(Tail::Call(call.clone())),
+            }
+        }
+        for (name, call) in &component_vars {
+            scope.compile_component(call, name.clone())?;
+        }
+
+        let mut data_model = Value::Object(Map::new());
+        let data_assignments = scope.data_assignments.clone();
+        let mut segments: Vec<&str> = Vec::new();
+        for (path, expr) in &data_assignments {
+            let value = scope.resolve_value(expr)?;
+            if path == "/" && !value.is_object() {
                 return Err(ExpressError::validation(
-                    "a block may declare at most one surface(...) statement",
+                    "a root data-model assignment must be an object",
                 ));
             }
-            for arg in args.iter().skip(1) {
-                match arg {
-                    Arg::Named(name, expr) if name == "update" => {
-                        update = matches!(expr.kind, ExprKind::Bool(true));
-                    }
-                    Arg::Named(name, expr) if name == "sendDataModel" => {
-                        send_data_model = Some(matches!(expr.kind, ExprKind::Bool(true)));
-                    }
-                    Arg::Named(name, expr) if name == "catalogId" => {
-                        selected_catalog = Some(literal_string(expr, "catalogId")?);
-                    }
-                    Arg::Named(name, expr) if name == "extensions" => {
-                        surface_extensions = Some(expr.clone());
-                    }
-                    Arg::Skipped => {}
-                    _ => {
-                        return Err(ExpressError::validation(format!(
-                            "unsupported surface(...) argument: {arg:?}"
-                        )))
-                    }
-                }
-            }
-            surface_stmt = Some((surface_id.clone(), args.clone()));
-        }
-    }
-
-    let surface_id = surface_stmt
-        .as_ref()
-        .map(|(id, _)| id.clone())
-        .or_else(|| options.surface_id.clone())
-        .unwrap_or_else(|| "default_surface".to_string());
-
-    if let Some(selected) = &selected_catalog {
-        if catalogs.catalog(selected).is_none() {
-            return Err(ExpressError::validation(format!(
-                "unknown surface catalogId {selected:?}"
-            )));
-        }
-    }
-    let surface_catalog_id = selected_catalog
-        .clone()
-        .or_else(|| catalogs.surface_default(selected_catalog.as_deref()));
-
-    let mut scope = Scope {
-        catalogs,
-        macros,
-        components: Vec::new(),
-        component_ids: HashMap::new(),
-        variables: HashMap::new(),
-        variable_cache: HashMap::new(),
-        resolving: HashSet::new(),
-        data_assignments: Vec::new(),
-        tails: Vec::new(),
-        surface_catalog_id: surface_catalog_id.clone(),
-        template_ids: program.template_ids(),
-        in_template: false,
-        seen_ids: HashSet::new(),
-        macro_error_policy: options.macro_error_policy,
-    };
-
-    let mut component_vars: Vec<(String, CallExpr)> = Vec::new();
-    for statement in &program.statements {
-        match statement {
-            Stmt::Surface { .. } => {}
-            Stmt::DeleteSurface { surface_id, .. } => {
-                scope.tails.push(Tail::Delete(surface_id.clone()));
-            }
-            Stmt::Assign {
-                target: AssignTarget::Path(path),
-                value,
-                ..
-            } => scope
-                .data_assignments
-                .push((normalize_path(path), value.clone())),
-            Stmt::Assign {
-                target: AssignTarget::Variable(name),
-                value,
-                span,
-            } => {
-                if let ExprKind::Call(call) = &value.kind {
-                    let is_component = scope.catalogs.has_component(&call.name)
-                        || scope
-                            .macros
-                            .is_some_and(|macros| macros.has_macro(&call.name));
-                    if is_component {
-                        if scope.component_ids.contains_key(name) {
-                            return Err(ExpressError::validation(format!(
-                                "component variable {name:?} is assigned twice"
-                            ))
-                            .at("", (span.start, span.end)));
-                        }
-                        // Register first so forward references resolve.
-                        scope.component_ids.insert(name.clone(), name.clone());
-                        component_vars.push((name.clone(), call.clone()));
-                        continue;
-                    }
-                }
-                if scope.variables.contains_key(name) {
-                    return Err(ExpressError::validation(format!(
-                        "variable {name:?} is assigned twice"
-                    )));
-                }
-                validate_expression_names(value, scope.catalogs)?;
-                scope.variables.insert(name.clone(), value.clone());
-            }
-            Stmt::Call { call, .. } => scope.tails.push(Tail::Call(call.clone())),
-        }
-    }
-    for (name, call) in &component_vars {
-        scope.compile_component(call, name.clone())?;
-    }
-
-    let mut data_model = Value::Object(Map::new());
-    let data_assignments = scope.data_assignments.clone();
-    for (path, expr) in &data_assignments {
-        let value = scope.resolve_value(expr)?;
-        if path == "/" && !value.is_object() {
-            return Err(ExpressError::validation(
-                "a root data-model assignment must be an object",
-            ));
-        }
-        if path == "/" || path.is_empty() {
-            data_model = value;
-        } else {
-            let segments: Vec<&str> = path
-                .split('/')
-                .filter(|segment| !segment.is_empty())
-                .collect();
-            if segments.is_empty() {
+            if path == "/" || path.is_empty() {
                 data_model = value;
             } else {
-                set_segments(&mut data_model, &segments, value);
+                segments.clear();
+                segments.extend(path.split('/').filter(|segment| !segment.is_empty()));
+                if segments.is_empty() {
+                    data_model = value;
+                } else {
+                    set_segments(&mut data_model, &segments, value);
+                }
             }
         }
-    }
 
-    if update && surface_extensions.is_some() {
-        return Err(ExpressError::validation(
-            "surface extensions are only valid when creating a surface",
-        ));
-    }
-    let surface_metadata = match &surface_extensions {
-        Some(expr) => {
-            let value = scope.resolve_value(expr)?;
-            if !value.is_object() {
-                return Err(ExpressError::validation("surface extensions must be a map"));
-            }
-            validate_extension_value(&value)?;
-            Some(json!({ "extensions": value }))
+        if update && surface_extensions.is_some() {
+            return Err(ExpressError::validation(
+                "surface extensions are only valid when creating a surface",
+            ));
         }
-        None => None,
-    };
+        let surface_metadata = match &surface_extensions {
+            Some(expr) => {
+                let value = scope.resolve_value(expr)?;
+                if !value.is_object() {
+                    return Err(ExpressError::validation("surface extensions must be a map"));
+                }
+                validate_extension_value(&value)?;
+                Some(json!({ "extensions": value }))
+            }
+            None => None,
+        };
 
-    let has_root = scope.component_ids.contains_key("root");
-    let create = has_root && !update;
-    let mut messages = Vec::new();
+        let has_root = scope.component_ids.contains_key("root");
+        let create = has_root && !update;
+        let mut messages = Vec::new();
 
-    if create {
-        messages.push(v10::AgentToRendererMessage {
-            version: "1.0".to_string(),
-            create_surface: Some(v10::CreateSurface {
-                surface_id: SurfaceId::new(surface_id.clone()),
-                catalog_id: surface_catalog_id.clone(),
-                send_data_model,
-                components: if scope.components.is_empty() {
-                    None
-                } else {
-                    Some(scope.components.clone())
-                },
-                data_model: if data_model.as_object().is_some_and(Map::is_empty) {
-                    None
-                } else {
-                    Some(data_model.clone())
-                },
-                metadata: surface_metadata.clone(),
-            }),
-            update_components: None,
-            update_data_model: None,
-            delete_surface: None,
-            call_renderer_function: None,
-            agent_function_response: None,
-        });
-    } else {
-        if !scope.components.is_empty() {
+        if create {
             messages.push(v10::AgentToRendererMessage {
                 version: "1.0".to_string(),
-                create_surface: None,
-                update_components: Some(v10::UpdateComponents {
+                create_surface: Some(v10::CreateSurface {
                     surface_id: SurfaceId::new(surface_id.clone()),
-                    components: scope.components.clone(),
+                    catalog_id: surface_catalog_id.clone(),
+                    send_data_model,
+                    components: if scope.components.is_empty() {
+                        None
+                    } else {
+                        Some(scope.components.clone())
+                    },
+                    data_model: if data_model.as_object().is_some_and(Map::is_empty) {
+                        None
+                    } else {
+                        Some(data_model.clone())
+                    },
+                    metadata: surface_metadata.clone(),
                 }),
+                update_components: None,
                 update_data_model: None,
                 delete_surface: None,
                 call_renderer_function: None,
                 agent_function_response: None,
             });
-        }
-        for (path, expr) in &data_assignments {
-            let value = scope.resolve_value(expr)?;
-            messages.push(v10::AgentToRendererMessage {
-                version: "1.0".to_string(),
-                create_surface: None,
-                update_components: None,
-                update_data_model: Some(v10::UpdateDataModel {
-                    surface_id: SurfaceId::new(surface_id.clone()),
-                    path: Some(path.clone()),
-                    value,
-                }),
-                delete_surface: None,
-                call_renderer_function: None,
-                agent_function_response: None,
-            });
-        }
-    }
-
-    let mut call_index = 0usize;
-    let tails_owned: Vec<Tail> = scope
-        .tails
-        .iter()
-        .map(|tail| match tail {
-            Tail::Call(call) => Tail::Call(call.clone()),
-            Tail::Delete(surface) => Tail::Delete(surface.clone()),
-        })
-        .collect();
-    for tail in &tails_owned {
-        match tail {
-            Tail::Call(call) => {
-                if call.name.starts_with('@') {
-                    return Err(ExpressError::validation(
-                        "system functions cannot be called as standalone statements",
-                    ));
-                }
-                call_index += 1;
-                let function = scope.resolve_function(call)?;
-                if function.requires_user_activation {
-                    return Err(ExpressError::validation(format!(
-                        "function {} requires a user activation and cannot be called as a standalone statement",
-                        function.name
-                    )));
-                }
-                if !matches!(
-                    function.allowed_callers.as_deref(),
-                    Some("agentOnly" | "rendererOrAgent")
-                ) {
-                    return Err(ExpressError::validation(format!(
-                        "function {} is rendererOnly and cannot be called by the agent",
-                        function.name
-                    )));
-                }
-                let mut call_function = scope.compile_function_call(call, &function)?;
-                if call_function.catalog_id.is_none() {
-                    call_function.catalog_id = Some(function.catalog_id.clone());
-                }
+        } else {
+            if !scope.components.is_empty() {
+                messages.push(v10::AgentToRendererMessage {
+                    version: "1.0".to_string(),
+                    create_surface: None,
+                    update_components: Some(v10::UpdateComponents {
+                        surface_id: SurfaceId::new(surface_id.clone()),
+                        components: scope.components.clone(),
+                    }),
+                    update_data_model: None,
+                    delete_surface: None,
+                    call_renderer_function: None,
+                    agent_function_response: None,
+                });
+            }
+            for (path, expr) in &data_assignments {
+                let value = scope.resolve_value(expr)?;
                 messages.push(v10::AgentToRendererMessage {
                     version: "1.0".to_string(),
                     create_surface: None,
                     update_components: None,
-                    update_data_model: None,
-                    delete_surface: None,
-                    call_renderer_function: Some(v10::CallRendererFunction {
-                        // Express standalone calls execute in the surface's
-                        // context; the optional envelope field is omitted, as
-                        // in the upstream compiler.
-                        surface_id: None,
-                        function_call_id: format!("call_{call_index}"),
-                        call_function,
+                    update_data_model: Some(v10::UpdateDataModel {
+                        surface_id: SurfaceId::new(surface_id.clone()),
+                        path: Some(path.clone()),
+                        value,
                     }),
+                    delete_surface: None,
+                    call_renderer_function: None,
                     agent_function_response: None,
                 });
             }
-            Tail::Delete(surface) => messages.push(v10::AgentToRendererMessage {
-                version: "1.0".to_string(),
-                create_surface: None,
-                update_components: None,
-                update_data_model: None,
-                delete_surface: Some(v10::DeleteSurface {
-                    surface_id: SurfaceId::new(surface.clone()),
-                }),
-                call_renderer_function: None,
-                agent_function_response: None,
-            }),
         }
-    }
 
-    Ok(CompiledBlock {
-        surface_id,
-        messages,
-        components: scope.components,
-        data_model,
-    })
+        let mut call_index = 0usize;
+        let tails_owned = std::mem::take(&mut scope.tails);
+        for tail in &tails_owned {
+            match tail {
+                Tail::Call(call) => {
+                    if call.name.starts_with('@') {
+                        return Err(ExpressError::validation(
+                            "system functions cannot be called as standalone statements",
+                        ));
+                    }
+                    call_index += 1;
+                    let function = scope.resolve_function(call)?;
+                    if function.requires_user_activation {
+                        return Err(ExpressError::validation(format!(
+                        "function {} requires a user activation and cannot be called as a standalone statement",
+                        function.name
+                    )));
+                    }
+                    if !matches!(
+                        function.allowed_callers.as_deref(),
+                        Some("agentOnly" | "rendererOrAgent")
+                    ) {
+                        return Err(ExpressError::validation(format!(
+                            "function {} is rendererOnly and cannot be called by the agent",
+                            function.name
+                        )));
+                    }
+                    let mut call_function = scope.compile_function_call(call, function)?;
+                    if call_function.catalog_id.is_none() {
+                        call_function.catalog_id = Some(function.catalog_id.clone());
+                    }
+                    messages.push(v10::AgentToRendererMessage {
+                        version: "1.0".to_string(),
+                        create_surface: None,
+                        update_components: None,
+                        update_data_model: None,
+                        delete_surface: None,
+                        call_renderer_function: Some(v10::CallRendererFunction {
+                            // Express standalone calls execute in the surface's
+                            // context; the optional envelope field is omitted, as
+                            // in the upstream compiler.
+                            surface_id: None,
+                            function_call_id: format!("call_{call_index}"),
+                            call_function,
+                        }),
+                        agent_function_response: None,
+                    });
+                }
+                Tail::Delete(surface) => messages.push(v10::AgentToRendererMessage {
+                    version: "1.0".to_string(),
+                    create_surface: None,
+                    update_components: None,
+                    update_data_model: None,
+                    delete_surface: Some(v10::DeleteSurface {
+                        surface_id: SurfaceId::new(surface.clone()),
+                    }),
+                    call_renderer_function: None,
+                    agent_function_response: None,
+                }),
+            }
+        }
+
+        Ok(CompiledBlock {
+            surface_id,
+            messages,
+            components: scope.components,
+            data_model,
+        })
+    }
 }
 
 struct Scope<'a> {
@@ -435,7 +437,7 @@ struct Scope<'a> {
     macro_error_policy: MacroErrorPolicy,
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
     fn compile_component(&mut self, call: &CallExpr, id: String) -> Result<String, ExpressError> {
         if let Some(macros) = self.macros {
             if macros.has_macro(&call.name) {
@@ -502,6 +504,7 @@ impl Scope<'_> {
         let mut assigned = HashSet::new();
         let mut positional = 0usize;
         let mut positional_pinned = false;
+        let mut checks = Vec::new();
         for arg in &call.args {
             match arg {
                 Arg::Named(name, expr) => {
@@ -548,18 +551,20 @@ impl Scope<'_> {
                 }
                 Arg::Positional(expr) => {
                     if let ExprKind::List(items) = &expr.kind {
-                        if !items.is_empty()
-                            && items
-                                .iter()
-                                .all(|item| matches!(item.kind, ExprKind::Check(_)))
-                        {
-                            let mut checks = Vec::new();
+                        let mut all_checks = !items.is_empty();
+                        for item in items {
+                            if !matches!(item.kind, ExprKind::Check(_)) {
+                                all_checks = false;
+                                break;
+                            }
+                        }
+                        if all_checks {
+                            checks.clear();
+                            let component_snapshot = self.components[index].clone();
                             for item in items {
                                 if let ExprKind::Check(check) = &item.kind {
-                                    checks.push(self.compile_check_expr(
-                                        check,
-                                        &self.components[index].clone(),
-                                    )?);
+                                    checks
+                                        .push(self.compile_check_expr(check, &component_snapshot)?);
                                 }
                             }
                             if let Some(map) = self.components[index].as_object_mut() {
@@ -567,7 +572,7 @@ impl Scope<'_> {
                                     .entry("@checks".to_string())
                                     .or_insert_with(|| Value::Array(Vec::new()));
                                 if let Some(array) = entry.as_array_mut() {
-                                    array.extend(checks);
+                                    array.append(&mut checks);
                                 }
                             }
                             continue;
@@ -942,7 +947,7 @@ impl Scope<'_> {
             }
             if !call.name.starts_with('@') {
                 let function = self.resolve_function(call)?;
-                let call = self.compile_function_call(call, &function)?;
+                let call = self.compile_function_call(call, function)?;
                 return Ok(
                     json!({ "functionCall": Value::Object(call.to_value().as_object().cloned().unwrap_or_default()) }),
                 );
@@ -1092,7 +1097,7 @@ impl Scope<'_> {
                 _ => {
                     let function = self.resolve_function(call)?;
                     Ok(Value::Object(
-                        self.compile_function_call(call, &function)?
+                        self.compile_function_call(call, function)?
                             .to_value()
                             .as_object()
                             .cloned()
@@ -1185,7 +1190,7 @@ impl Scope<'_> {
         Ok(value)
     }
 
-    fn resolve_function(&self, call: &CallExpr) -> Result<FunctionDef, ExpressError> {
+    fn resolve_function(&self, call: &CallExpr) -> Result<&'a FunctionDef, ExpressError> {
         if call.name.starts_with('@') {
             return Err(ExpressError::validation(format!(
                 "system function {} cannot be resolved through a catalog",
@@ -1199,15 +1204,11 @@ impl Scope<'_> {
                     kind: ExprKind::String(value),
                     ..
                 },
-            ) if name == "catalogId" => Some(value.clone()),
+            ) if name == "catalogId" => Some(value.as_str()),
             _ => None,
         });
         self.catalogs
-            .function(
-                &call.name,
-                explicit.as_deref().or(self.surface_catalog_id.as_deref()),
-            )
-            .cloned()
+            .function(&call.name, explicit.or(self.surface_catalog_id.as_deref()))
             .map_err(|error| error.with_signature(format!("{}(...)", call.name)))
     }
 
@@ -1226,8 +1227,7 @@ impl Scope<'_> {
                     explicit_catalog = Some(literal_string(expr, "catalogId")?);
                 }
                 Arg::Named(name, expr) => {
-                    let definition = function.args.iter().find(|arg| &arg.name == name);
-                    let Some(definition) = definition else {
+                    let Some(definition) = function.arg(name) else {
                         return Err(ExpressError::validation(format!(
                             "function {} has no argument {name:?}",
                             function.name
@@ -1309,8 +1309,7 @@ impl Scope<'_> {
         });
         let function = self
             .catalogs
-            .function(&check.name, explicit_catalog.as_deref())?
-            .clone();
+            .function(&check.name, explicit_catalog.as_deref())?;
 
         let mut catalog_id = explicit_catalog;
         let mut message = None;
@@ -1324,7 +1323,6 @@ impl Scope<'_> {
             .iter()
             .filter(|arg| arg.name != "value")
             .collect();
-
         for (index, arg) in check.args.iter().enumerate() {
             match arg {
                 Arg::Named(name, expr) if name == "catalogId" => {
@@ -1334,9 +1332,9 @@ impl Scope<'_> {
                     message = Some(literal_string(expr, "message")?);
                 }
                 Arg::Named(name, expr) => {
-                    let definition = remaining
-                        .iter()
-                        .find(|definition| &definition.name == name)
+                    let definition = function
+                        .arg(name)
+                        .filter(|definition| definition.name != "value")
                         .ok_or_else(|| {
                             ExpressError::validation(format!(
                                 "function {} has no argument {name:?}",
@@ -1441,8 +1439,9 @@ impl Scope<'_> {
         }
 
         let condition = if let Some(call) = custom_condition {
+            let function = self.resolve_function(&call)?;
             Value::Object(
-                self.compile_function_call(&call.clone(), &self.resolve_function(&call)?)?
+                self.compile_function_call(&call, function)?
                     .to_value()
                     .as_object()
                     .cloned()

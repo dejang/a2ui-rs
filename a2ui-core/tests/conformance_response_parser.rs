@@ -12,6 +12,8 @@ mod tests {
         let mut ran = 0usize;
         let mut skipped = 0usize;
         let mut failures = Vec::new();
+        let mut parts_json = Vec::new();
+        let mut wrap_parts = Vec::new();
 
         for case in &cases {
             let name = case
@@ -33,14 +35,12 @@ mod tests {
                         continue;
                     }
                     ran += 1;
-                    let parts_json: Vec<serde_json::Value> = unwrap_response(input)
-                        .into_iter()
-                        .map(|part| match part {
-                            Part::Text(text) => serde_json::json!({ "text": text }),
-                            Part::Payload(payload) => serde_json::json!({ "a2ui_raw": payload }),
-                        })
-                        .collect();
-                    let actual = serde_json::to_value(parts_json).unwrap();
+                    parts_json.clear();
+                    parts_json.extend(unwrap_response(input).into_iter().map(|part| match part {
+                        Part::Text(text) => serde_json::json!({ "text": text }),
+                        Part::Payload(payload) => serde_json::json!({ "a2ui_raw": payload }),
+                    }));
+                    let actual = serde_json::to_value(&parts_json).unwrap();
                     let expected = serde_json::to_value(expected_value).unwrap();
                     if actual != expected {
                         failures.push(format!("{name}\nexpected: {expected}\nactual:   {actual}"));
@@ -51,24 +51,20 @@ mod tests {
                         skipped += 1;
                         continue;
                     };
-                    let parts: Vec<Part> = parts
-                        .as_sequence()
-                        .unwrap()
-                        .iter()
-                        .map(|part| {
-                            if let Some(text) = part.get("text").and_then(Yaml::as_str) {
-                                Part::Text(text.to_string())
-                            } else {
-                                Part::Payload(
-                                    part.get("a2ui_raw")
-                                        .and_then(Yaml::as_str)
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                )
-                            }
-                        })
-                        .collect();
-                    let actual = wrap_response(&parts);
+                    wrap_parts.clear();
+                    wrap_parts.extend(parts.as_sequence().unwrap().iter().map(|part| {
+                        if let Some(text) = part.get("text").and_then(Yaml::as_str) {
+                            Part::Text(text.to_string())
+                        } else {
+                            Part::Payload(
+                                part.get("a2ui_raw")
+                                    .and_then(Yaml::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                            )
+                        }
+                    }));
+                    let actual = wrap_response(&wrap_parts);
                     ran += 1;
                     if let Some(expected) = case.get("expect_output").and_then(Yaml::as_str) {
                         if actual != expected {
