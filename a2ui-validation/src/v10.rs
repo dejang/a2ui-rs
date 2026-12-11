@@ -106,8 +106,8 @@ impl StableSchemaRegistry {
     /// Register a catalog definition. The catalog must validate against the
     /// stable `catalog_definition.json` schema.
     pub fn with_catalog(mut self, catalog: Value) -> Result<Self, Vec<ValidationError>> {
-        let catalog = normalize_catalog(catalog);
         self.catalog = catalog;
+        self.normalize_catalog();
         let catalog = self.catalog.clone();
         self.validate_catalog(&catalog, "")?;
         Ok(self)
@@ -228,11 +228,7 @@ impl StableSchemaRegistry {
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
         let envelope = self.document("agent_to_renderer.json")?.clone();
-        // The envelope is validated with a permissive catalog so mixed surfaces
-        // pass structural checks; each component and function call is validated
-        // against its own catalog below.
-        let mut envelope_registry = self.clone();
-        envelope_registry.catalog = permissive_catalog();
+        let envelope_registry = self.with_permissive_catalog();
         envelope_registry.run(&envelope, message, surface_id)?;
 
         let mut errors = Vec::new();
@@ -472,7 +468,10 @@ impl StableSchemaRegistry {
                 .and_then(|definition| definition.get("allowedChildren"))
                 .and_then(Value::as_array);
 
-            for child_id in child_references(component, parent_def) {
+            let children = parent_def
+                .map(|def| ComponentSchema(def).child_references(component))
+                .unwrap_or_default();
+            for child_id in children {
                 let Some(child_type) = types.get(&child_id) else {
                     continue;
                 };
@@ -608,6 +607,110 @@ impl StableSchemaRegistry {
         let schema = self.document("agent_capabilities.json")?.clone();
         self.run(&schema, capabilities, surface_id)
     }
+
+    fn normalize_catalog(&mut self) {
+        let Some(object) = self.catalog.as_object_mut() else {
+            return;
+        };
+        let components: Vec<Value> = object
+            .get("components")
+            .and_then(Value::as_object)
+            .map(|components| {
+                components
+                    .keys()
+                    .map(|name| json!({"$ref": format!("#/components/{name}")}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let functions: Vec<Value> = object
+            .get("functions")
+            .and_then(Value::as_object)
+            .map(|functions| {
+                functions
+                    .keys()
+                    .map(|name| json!({"$ref": format!("#/functions/{name}")}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let defs = object
+            .entry("$defs".to_string())
+            .or_insert_with(|| json!({}));
+        if let Some(defs) = defs.as_object_mut() {
+            defs.entry("anyComponent".to_string()).or_insert_with(|| {
+                if components.is_empty() {
+                    json!({"not": {}})
+                } else {
+                    json!({"oneOf": components})
+                }
+            });
+            defs.entry("anyFunction".to_string()).or_insert_with(|| {
+                if functions.is_empty() {
+                    json!({"not": {}})
+                } else {
+                    json!({"oneOf": functions})
+                }
+            });
+        }
+    }
+
+    fn with_permissive_catalog(&self) -> Self {
+        let mut registry = self.clone();
+        registry.catalog = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": format!("{BASE}{CATALOG_PLACEHOLDER}"),
+            "catalogId": "a2ui-rs/permissive",
+            "protocolVersion": "1.0",
+            "$defs": {
+                "anyComponent": {"type": "object", "additionalProperties": true},
+                "anyFunction": {"type": "object", "additionalProperties": true}
+            }
+        });
+        registry
+    }
+}
+
+struct ComponentSchema<'a>(&'a Value);
+
+impl<'a> ComponentSchema<'a> {
+    fn properties(&self) -> Vec<(&'a str, &'a Value)> {
+        let mut properties = Vec::new();
+        if let Some(branches) = self.0.get("allOf").and_then(Value::as_array) {
+            for branch in branches {
+                properties.extend(ComponentSchema(branch).properties());
+            }
+        }
+        if let Some(map) = self.0.get("properties").and_then(Value::as_object) {
+            for (name, schema) in map {
+                properties.push((name.as_str(), schema));
+            }
+        }
+        properties
+    }
+
+    fn child_references(&self, component: &Value) -> Vec<String> {
+        let mut children = Vec::new();
+        for (name, schema) in self.properties() {
+            let is_child = schema
+                .get("$ref")
+                .and_then(Value::as_str)
+                .is_some_and(|reference| {
+                    reference.ends_with("/Child") || reference.ends_with("/ChildList")
+                })
+                || (schema.get("type").and_then(Value::as_str) == Some("array")
+                    && schema
+                        .get("items")
+                        .and_then(|items| items.get("$ref"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|reference| reference.ends_with("/ComponentId")));
+            if !is_child {
+                continue;
+            }
+            if let Some(value) = component.get(name) {
+                collect_child_reference(value, &mut children);
+            }
+        }
+        children
+    }
 }
 
 fn is_uax31_identifier(value: &str) -> bool {
@@ -619,108 +722,6 @@ fn is_uax31_identifier(value: &str) -> bool {
         return false;
     }
     chars.all(|character| character == '_' || unicode_ident::is_xid_continue(character))
-}
-
-fn normalize_catalog(mut catalog: Value) -> Value {
-    let Some(object) = catalog.as_object_mut() else {
-        return catalog;
-    };
-    let components: Vec<Value> = object
-        .get("components")
-        .and_then(Value::as_object)
-        .map(|components| {
-            components
-                .keys()
-                .map(|name| json!({"$ref": format!("#/components/{name}")}))
-                .collect()
-        })
-        .unwrap_or_default();
-    let functions: Vec<Value> = object
-        .get("functions")
-        .and_then(Value::as_object)
-        .map(|functions| {
-            functions
-                .keys()
-                .map(|name| json!({"$ref": format!("#/functions/{name}")}))
-                .collect()
-        })
-        .unwrap_or_default();
-    let defs = object
-        .entry("$defs".to_string())
-        .or_insert_with(|| json!({}));
-    if let Some(defs) = defs.as_object_mut() {
-        defs.entry("anyComponent".to_string()).or_insert_with(|| {
-            if components.is_empty() {
-                json!({"not": {}})
-            } else {
-                json!({"oneOf": components})
-            }
-        });
-        defs.entry("anyFunction".to_string()).or_insert_with(|| {
-            if functions.is_empty() {
-                json!({"not": {}})
-            } else {
-                json!({"oneOf": functions})
-            }
-        });
-    }
-    catalog
-}
-
-fn permissive_catalog() -> Value {
-    json!({
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": format!("{BASE}{CATALOG_PLACEHOLDER}"),
-        "catalogId": "a2ui-rs/permissive",
-        "protocolVersion": "1.0",
-        "$defs": {
-            "anyComponent": {"type": "object", "additionalProperties": true},
-            "anyFunction": {"type": "object", "additionalProperties": true}
-        }
-    })
-}
-
-fn child_references(component: &Value, parent_def: Option<&Value>) -> Vec<String> {
-    let mut children = Vec::new();
-    let Some(parent_def) = parent_def else {
-        return children;
-    };
-    for (name, schema) in catalog_properties(parent_def) {
-        let is_child = schema
-            .get("$ref")
-            .and_then(Value::as_str)
-            .is_some_and(|reference| {
-                reference.ends_with("/Child") || reference.ends_with("/ChildList")
-            })
-            || (schema.get("type").and_then(Value::as_str) == Some("array")
-                && schema
-                    .get("items")
-                    .and_then(|items| items.get("$ref"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|reference| reference.ends_with("/ComponentId")));
-        if !is_child {
-            continue;
-        }
-        if let Some(value) = component.get(&name) {
-            collect_child_reference(value, &mut children);
-        }
-    }
-    children
-}
-
-fn catalog_properties(definition: &Value) -> Vec<(String, Value)> {
-    let mut properties = Vec::new();
-    if let Some(branches) = definition.get("allOf").and_then(Value::as_array) {
-        for branch in branches {
-            properties.extend(catalog_properties(branch));
-        }
-    }
-    if let Some(map) = definition.get("properties").and_then(Value::as_object) {
-        for (name, schema) in map {
-            properties.push((name.clone(), schema.clone()));
-        }
-    }
-    properties
 }
 
 fn collect_child_reference(value: &Value, children: &mut Vec<String>) {
@@ -898,8 +899,9 @@ mod tests {
 mod composition_tests {
     use super::*;
 
-    fn catalog_with_constraints() -> Value {
-        json!({
+    #[test]
+    fn enforces_allowed_parents_and_root() {
+        let catalog = json!({
             "catalogId": "c",
             "protocolVersion": "1.0",
             "components": {
@@ -927,14 +929,8 @@ mod composition_tests {
                 ]},
                 "anyFunction": {"not": {}}
             }
-        })
-    }
-
-    #[test]
-    fn enforces_allowed_parents_and_root() {
-        let registry = StableSchemaRegistry::new()
-            .with_catalog(catalog_with_constraints())
-            .unwrap();
+        });
+        let registry = StableSchemaRegistry::new().with_catalog(catalog).unwrap();
         registry
             .validate_composition(
                 &[

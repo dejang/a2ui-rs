@@ -30,33 +30,112 @@ pub struct ParsedResponse {
 
 /// Tokenize a response into text and raw Express payloads.
 pub fn unwrap_response(response: &str) -> Vec<Part> {
-    let mut parts = Vec::new();
-    let mut rest = response;
+    ResponseUnwrapper::new(response).into_parts()
+}
 
-    loop {
-        if let Some((open_start, open_end)) = find_open_tag(rest) {
-            push_text(&mut parts, &rest[..open_start]);
-            let after_open = &rest[open_end..];
-            if let Some(close) = find_close_tag(after_open) {
-                parts.push(Part::Payload(clean_payload(&after_open[..close])));
-                rest = &after_open[close + CLOSE.len()..];
+struct ResponseUnwrapper<'a> {
+    rest: &'a str,
+    parts: Vec<Part>,
+}
+
+impl<'a> ResponseUnwrapper<'a> {
+    fn new(response: &'a str) -> Self {
+        Self {
+            rest: response,
+            parts: Vec::new(),
+        }
+    }
+
+    fn into_parts(mut self) -> Vec<Part> {
+        loop {
+            if let Some((open_start, open_end)) = find_open_tag(self.rest) {
+                self.push_text(&self.rest[..open_start]);
+                let after_open = &self.rest[open_end..];
+                if let Some(close) = find_close_tag(after_open) {
+                    self.push_payload(&after_open[..close]);
+                    self.rest = &after_open[close + CLOSE.len()..];
+                    continue;
+                }
+                self.push_payload(after_open);
+                break;
+            }
+
+            if let Some((start, close)) = self.find_bare_payload() {
+                self.push_text(&self.rest[..start]);
+                self.push_payload(&self.rest[start..close]);
+                self.rest = &self.rest[close + CLOSE.len()..];
                 continue;
             }
-            parts.push(Part::Payload(clean_payload(after_open)));
+
+            self.push_text(self.rest);
             break;
         }
-
-        if let Some((start, close)) = find_bare_payload(rest) {
-            push_text(&mut parts, &rest[..start]);
-            parts.push(Part::Payload(clean_payload(&rest[start..close])));
-            rest = &rest[close + CLOSE.len()..];
-            continue;
-        }
-
-        push_text(&mut parts, rest);
-        break;
+        self.parts
     }
-    parts
+
+    fn find_bare_payload(&self) -> Option<(usize, usize)> {
+        let mut offset = 0usize;
+        for line in self.rest.split_inclusive('\n') {
+            let end = offset + line.len();
+            if self.starts_express_statement(offset, end) {
+                if let Some(close) = find_close_tag(&self.rest[offset..]) {
+                    return Some((offset, offset + close));
+                }
+            }
+            offset = end;
+        }
+        None
+    }
+
+    fn starts_express_statement(&self, start: usize, end: usize) -> bool {
+        let line = self.rest[start..end].trim_start();
+        if line.starts_with("surface(")
+            || line.starts_with("deleteSurface(")
+            || line.starts_with("```a2ui")
+            || line.starts_with('$')
+        {
+            return true;
+        }
+        let mut chars = line.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !(first == '_' || first.is_alphabetic()) {
+            return false;
+        }
+        let rest = chars.as_str();
+        if let Some(index) = rest.find('=') {
+            let before = rest[..index].trim();
+            return !before.is_empty()
+                && before
+                    .chars()
+                    .all(|character| character == '_' || character.is_alphanumeric());
+        }
+        false
+    }
+
+    fn push_payload(&mut self, payload: &str) {
+        let mut payload = payload.trim();
+        if let Some(rest) = payload.strip_prefix("```a2ui") {
+            payload = rest.trim_start_matches(['\r', '\n']).trim_start();
+        } else if let Some(rest) = payload.strip_prefix("```") {
+            payload = rest.trim_start_matches(['\r', '\n']).trim_start();
+        }
+        if let Some(rest) = payload.strip_suffix("```") {
+            payload = rest.trim_end();
+        }
+        self.parts.push(Part::Payload(
+            payload.trim().trim_matches('`').trim().to_string(),
+        ));
+    }
+
+    fn push_text(&mut self, text: &str) {
+        let trimmed = text.trim();
+        let trimmed = trimmed.trim_matches('`').trim();
+        if !trimmed.is_empty() {
+            self.parts.push(Part::Text(trimmed.to_string()));
+        }
+    }
 }
 
 fn find_open_tag(text: &str) -> Option<(usize, usize)> {
@@ -73,67 +152,6 @@ fn find_open_tag(text: &str) -> Option<(usize, usize)> {
         return None;
     }
     None
-}
-
-fn find_bare_payload(text: &str) -> Option<(usize, usize)> {
-    let mut offset = 0usize;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if starts_express_statement(trimmed) {
-            if let Some(close) = find_close_tag(&text[offset..]) {
-                return Some((offset, offset + close));
-            }
-        }
-        offset += line.len();
-    }
-    None
-}
-
-fn starts_express_statement(line: &str) -> bool {
-    if line.starts_with("surface(")
-        || line.starts_with("deleteSurface(")
-        || line.starts_with("```a2ui")
-        || line.starts_with('$')
-    {
-        return true;
-    }
-    let mut chars = line.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first == '_' || first.is_alphabetic()) {
-        return false;
-    }
-    let rest: String = chars.collect();
-    if let Some(index) = rest.find('=') {
-        let before = rest[..index].trim();
-        return !before.is_empty()
-            && before
-                .chars()
-                .all(|character| character == '_' || character.is_alphanumeric());
-    }
-    false
-}
-
-fn clean_payload(payload: &str) -> String {
-    let mut payload = payload.trim();
-    if let Some(rest) = payload.strip_prefix("```a2ui") {
-        payload = rest.trim_start_matches(['\r', '\n']).trim_start();
-    } else if let Some(rest) = payload.strip_prefix("```") {
-        payload = rest.trim_start_matches(['\r', '\n']).trim_start();
-    }
-    if let Some(rest) = payload.strip_suffix("```") {
-        payload = rest.trim_end();
-    }
-    payload.trim().trim_matches('`').trim().to_string()
-}
-
-fn push_text(parts: &mut Vec<Part>, text: &str) {
-    let trimmed = text.trim();
-    let trimmed = trimmed.trim_matches('`').trim();
-    if !trimmed.is_empty() {
-        parts.push(Part::Text(trimmed.to_string()));
-    }
 }
 
 /// Write parts back out as a model would emit them.
@@ -281,8 +299,7 @@ impl ExpressStream {
                 continue;
             }
 
-            let (statements, rest) = take_complete_statements(&self.buffer);
-            self.buffer = rest;
+            let statements = self.take_complete_statements();
             for statement in statements {
                 self.block_text.push_str(&statement);
                 self.flush_delta(&mut events, false)?;
@@ -324,17 +341,19 @@ impl ExpressStream {
         options.update = Some(self.surface_created);
         let compiled = compile(&program, &self.catalogs, self.macros.as_ref(), &options)?;
 
-        let has_root = program_has_root(&program);
-        let explicit_update = program_updates_surface(&program);
+        let has_root = program.has_root();
+        let explicit_update = program.updates_surface();
         let initial_update_allowed = self.surface_created
             || explicit_update
             || (final_flush
                 && !has_root
-                && !program_has_component_assignment(
-                    &program,
-                    &self.catalogs,
-                    self.macros.as_ref(),
-                ));
+                && !program.has_component_assignment(|name| {
+                    self.catalogs.has_component(name)
+                        || self
+                            .macros
+                            .as_ref()
+                            .is_some_and(|macros| macros.has_macro(name))
+                }));
 
         let mut new_messages = Vec::new();
         let mut saw_create = false;
@@ -415,58 +434,104 @@ impl ExpressStream {
             events.push(StreamEvent::Text(text.to_string()));
         }
     }
-}
 
-fn program_has_root(program: &Program) -> bool {
-    program.statements.iter().any(|statement| {
-        matches!(
-            statement,
-            super::ast::Stmt::Assign {
-                target: super::ast::AssignTarget::Variable(name),
-                ..
-            } if name == "root"
-        )
-    })
-}
+    fn take_complete_statements(&mut self) -> Vec<String> {
+        let mut statements = Vec::new();
+        let mut start = 0usize;
+        let mut depth = 0i32;
+        let mut chars = self.buffer.char_indices().peekable();
+        let mut in_string = false;
+        let mut raw_string = false;
+        let mut triple = false;
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
+        let mut quote = '\0';
+        let mut previous = '\0';
 
-fn program_updates_surface(program: &Program) -> bool {
-    program.statements.iter().any(|statement| {
-        let super::ast::Stmt::Surface { args, .. } = statement else {
-            return false;
-        };
-        args.iter().any(|arg| {
-            matches!(
-                arg,
-                super::ast::Arg::Named(name, super::ast::Expr {
-                    kind: super::ast::ExprKind::Bool(true),
-                    ..
-                }) if name == "update"
-            )
-        })
-    })
-}
+        while let Some((index, character)) = chars.next() {
+            if in_line_comment {
+                if character == '\n' {
+                    in_line_comment = false;
+                    if depth == 0 {
+                        statements.push(self.buffer[start..=index].to_string());
+                        start = index + character.len_utf8();
+                    }
+                }
+                continue;
+            }
+            if in_block_comment {
+                if previous == '*' && character == '/' {
+                    in_block_comment = false;
+                }
+                previous = character;
+                continue;
+            }
+            if in_string {
+                if triple {
+                    if character == '"' && chars.peek().map(|(_, next)| *next) == Some('"') {
+                        chars.next();
+                        if chars.peek().map(|(_, next)| *next) == Some('"') {
+                            chars.next();
+                            in_string = false;
+                            triple = false;
+                        }
+                    }
+                } else if !raw_string && character == '\\' {
+                    chars.next();
+                } else if character == quote {
+                    in_string = false;
+                }
+                previous = character;
+                continue;
+            }
+            match character {
+                'r' if chars.peek().is_some_and(|(_, next)| *next == '"') => {
+                    chars.next();
+                    in_string = true;
+                    raw_string = true;
+                    quote = '"';
+                }
+                '"' if chars.peek().map(|(_, next)| *next) == Some('"') => {
+                    chars.next();
+                    if chars.peek().map(|(_, next)| *next) == Some('"') {
+                        chars.next();
+                        in_string = true;
+                        triple = true;
+                        raw_string = false;
+                        quote = '"';
+                    }
+                }
+                '"' | '\'' => {
+                    in_string = true;
+                    triple = false;
+                    raw_string = false;
+                    quote = character;
+                }
+                '#' => in_line_comment = true,
+                '-' if previous == '-' => in_line_comment = true,
+                '/' => {
+                    if let Some((_, '/')) = chars.peek().copied() {
+                        chars.next();
+                        in_line_comment = true;
+                    } else if let Some((_, '*')) = chars.peek().copied() {
+                        chars.next();
+                        in_block_comment = true;
+                    }
+                }
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = (depth - 1).max(0),
+                '\n' | ';' if depth == 0 => {
+                    statements.push(self.buffer[start..=index].to_string());
+                    start = index + character.len_utf8();
+                }
+                _ => {}
+            }
+            previous = character;
+        }
 
-fn program_has_component_assignment(
-    program: &Program,
-    catalogs: &CatalogSet,
-    macros: Option<&MacroRegistry>,
-) -> bool {
-    program.statements.iter().any(|statement| {
-        let super::ast::Stmt::Assign {
-            target: super::ast::AssignTarget::Variable(_),
-            value:
-                super::ast::Expr {
-                    kind: super::ast::ExprKind::Call(call),
-                    ..
-                },
-            ..
-        } = statement
-        else {
-            return false;
-        };
-        catalogs.has_component(&call.name)
-            || macros.is_some_and(|macros| macros.has_macro(&call.name))
-    })
+        self.buffer.drain(..start);
+        statements
+    }
 }
 
 /// Find `</a2ui>` outside strings and comments.
@@ -591,107 +656,6 @@ fn collect_data_paths(
             );
         }
     }
-}
-
-/// Split complete statements from the front of a stream buffer.
-///
-/// A statement ends at a newline or semicolon at bracket depth zero, outside
-/// strings and comments. Newlines inside parentheses or maps are retained.
-fn take_complete_statements(buffer: &str) -> (Vec<String>, String) {
-    let mut statements = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0i32;
-    let mut chars = buffer.char_indices().peekable();
-    let mut in_string = false;
-    let mut raw_string = false;
-    let mut triple = false;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
-    let mut quote = '\0';
-    let mut previous = '\0';
-
-    while let Some((index, character)) = chars.next() {
-        if in_line_comment {
-            if character == '\n' {
-                in_line_comment = false;
-                if depth == 0 {
-                    statements.push(buffer[start..=index].to_string());
-                    start = index + character.len_utf8();
-                }
-            }
-            continue;
-        }
-        if in_block_comment {
-            if previous == '*' && character == '/' {
-                in_block_comment = false;
-            }
-            previous = character;
-            continue;
-        }
-        if in_string {
-            if triple {
-                if character == '"' && chars.peek().map(|(_, next)| *next) == Some('"') {
-                    chars.next();
-                    if chars.peek().map(|(_, next)| *next) == Some('"') {
-                        chars.next();
-                        in_string = false;
-                        triple = false;
-                    }
-                }
-            } else if !raw_string && character == '\\' {
-                chars.next();
-            } else if character == quote {
-                in_string = false;
-            }
-            previous = character;
-            continue;
-        }
-        match character {
-            'r' if chars.peek().is_some_and(|(_, next)| *next == '"') => {
-                chars.next();
-                in_string = true;
-                raw_string = true;
-                quote = '"';
-            }
-            '"' if chars.peek().map(|(_, next)| *next) == Some('"') => {
-                chars.next();
-                if chars.peek().map(|(_, next)| *next) == Some('"') {
-                    chars.next();
-                    in_string = true;
-                    triple = true;
-                    raw_string = false;
-                    quote = '"';
-                }
-            }
-            '"' | '\'' => {
-                in_string = true;
-                triple = false;
-                raw_string = false;
-                quote = character;
-            }
-            '#' => in_line_comment = true,
-            '-' if previous == '-' => in_line_comment = true,
-            '/' => {
-                if let Some((_, '/')) = chars.peek().copied() {
-                    chars.next();
-                    in_line_comment = true;
-                } else if let Some((_, '*')) = chars.peek().copied() {
-                    chars.next();
-                    in_block_comment = true;
-                }
-            }
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = (depth - 1).max(0),
-            '\n' | ';' if depth == 0 => {
-                statements.push(buffer[start..=index].to_string());
-                start = index + character.len_utf8();
-            }
-            _ => {}
-        }
-        previous = character;
-    }
-
-    (statements, buffer[start..].to_string())
 }
 
 #[cfg(test)]

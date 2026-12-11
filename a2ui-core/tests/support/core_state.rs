@@ -11,6 +11,37 @@ pub struct SurfaceState {
     pub send_data_model: Option<bool>,
 }
 
+impl SurfaceState {
+    pub fn components_contain(&self, expected: &Value) -> bool {
+        let Some(expected) = expected.as_array() else {
+            return false;
+        };
+        expected.iter().all(|expected_component| {
+            let id = expected_component.get("id").and_then(Value::as_str);
+            self.components.iter().any(|actual_component| {
+                id.is_none() || actual_component.get("id").and_then(Value::as_str) == id
+            }) && self.components.iter().any(|actual_component| {
+                (id.is_none() || actual_component.get("id").and_then(Value::as_str) == id)
+                    && expected_component.as_object().is_some_and(|expected_map| {
+                        actual_component.as_object().is_some_and(|actual_map| {
+                            expected_map.iter().all(|(key, value)| {
+                                actual_map.get(key).is_some_and(|actual| {
+                                    if let Some(expected_obj) = value.as_object() {
+                                        actual
+                                            .as_object()
+                                            .is_some_and(|actual_obj| actual_obj == expected_obj)
+                                    } else {
+                                        actual == value
+                                    }
+                                })
+                            })
+                        })
+                    })
+            })
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CoreState {
     pub surfaces: BTreeMap<String, SurfaceState>,
@@ -42,7 +73,9 @@ impl CoreState {
                     data_model,
                     send_data_model: create.get("sendDataModel").and_then(Value::as_bool),
                 };
-                surface.components = normalize_components(surface.components);
+                for component in &mut surface.components {
+                    normalize_component(component);
+                }
                 self.surfaces.insert(surface_id, surface);
             } else if let Some(update) = message.get("updateComponents") {
                 let surface_id = surface_id(update)?;
@@ -50,13 +83,13 @@ impl CoreState {
                     .surfaces
                     .get_mut(&surface_id)
                     .ok_or_else(|| format!("surface {surface_id:?} does not exist"))?;
-                for component in update
+                for mut component in update
                     .get("components")
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default()
                 {
-                    let component = normalize_component(component);
+                    normalize_component(&mut component);
                     let id = component
                         .get("id")
                         .and_then(Value::as_str)
@@ -105,17 +138,11 @@ fn surface_id(value: &Value) -> Result<String, String> {
         .ok_or_else(|| "surfaceId missing".to_string())
 }
 
-fn normalize_components(components: Vec<Value>) -> Vec<Value> {
-    components.into_iter().map(normalize_component).collect()
-}
-
-fn normalize_component(component: Value) -> Value {
-    let mut component = component;
+fn normalize_component(component: &mut Value) {
     if let Some(map) = component.as_object_mut() {
         map.remove("catalogId");
         map.remove("@catalogId");
     }
-    component
 }
 
 pub fn pointer_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
@@ -234,25 +261,15 @@ fn pointer_segments(path: &str) -> Vec<String> {
 }
 
 pub fn resolve_path(path: &str, context: Option<&str>) -> String {
-    if path.starts_with('/') {
-        return normalize_pointer(path);
-    }
-    let base = context.unwrap_or("");
-    let mut segments: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            other => segments.push(other),
-        }
-    }
-    format!("/{}", segments.join("/"))
-}
-
-fn normalize_pointer(path: &str) -> String {
-    let mut segments: Vec<&str> = Vec::new();
+    let mut segments: Vec<&str> = if path.starts_with('/') {
+        Vec::new()
+    } else {
+        context
+            .unwrap_or("")
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
     for segment in path.split('/') {
         match segment {
             "" | "." => {}

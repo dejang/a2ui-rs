@@ -10,13 +10,6 @@ mod tests {
     use a2ui_core::express::{compile_str, CatalogSet, CompileOptions, ExpressErrorKind};
     use serde_yaml::Value as Yaml;
 
-    fn fixture_path(relative: &str) -> PathBuf {
-        let file = relative.rsplit('/').next().unwrap_or(relative);
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/conformance/catalogs")
-            .join(file)
-    }
-
     fn get<'a>(value: &'a Yaml, key: &str) -> Option<&'a Yaml> {
         value.get(key)
     }
@@ -68,7 +61,10 @@ mod tests {
                             missing = true;
                             break;
                         }
-                        let path = fixture_path(path);
+                        let file = path.rsplit('/').next().unwrap_or(path);
+                        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("tests/data/conformance/catalogs")
+                            .join(file);
                         if !path.exists() {
                             missing = true;
                             break;

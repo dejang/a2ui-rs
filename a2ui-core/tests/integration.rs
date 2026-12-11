@@ -126,7 +126,8 @@ mod tests {
         );
 
         // 3. Build prompt context for LLM
-        let prompt_ctx = build_prompt_context_v09(&catalog, &catalog_schema);
+        let prompt_ctx =
+            build_prompt_context_v09_with_version(&catalog, &catalog_schema, SpecVersion::V0_9_1);
         assert!(prompt_ctx.protocol_description.contains("v0.9.1"));
         assert!(prompt_ctx.catalog_schema_json.contains("version"));
 

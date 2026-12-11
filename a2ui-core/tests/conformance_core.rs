@@ -20,62 +20,60 @@ mod tests {
         pointer_delete, pointer_get, pointer_set, resolve_path, CoreState,
     };
 
-    fn fixture(relative: &str) -> Option<PathBuf> {
-        let file = relative.rsplit('/').next()?;
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data")
-            .join(file);
-        path.exists().then_some(path)
-    }
+    struct ValidatorCase<'a>(&'a Yaml);
 
-    fn basic_catalog() -> Value {
-        serde_json::from_str(include_str!("data/basic_catalog_v1.json")).unwrap()
-    }
-
-    fn catalogs_for_case(case: &Yaml) -> HashMap<String, Value> {
-        let mut catalogs = HashMap::new();
-        if let Some(paths) = case.get("catalogPaths").and_then(Yaml::as_sequence) {
-            for path in paths.iter().filter_map(Yaml::as_str) {
-                if path.contains("v0_9") || path.contains("v09") {
-                    continue;
-                }
-                let value = if path.contains("basic/v1/catalog.json") {
-                    basic_catalog()
-                } else if let Some(path) = fixture(path) {
-                    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-                } else {
-                    continue;
-                };
-                let id = value
-                    .get("catalogId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("basic")
-                    .to_string();
-                catalogs.insert(id, value.clone());
-                if path.contains("basic/v1/catalog.json") {
-                    catalogs.insert(
-                        "https://a2ui.org/catalogs/basic/v1/catalog.json".to_string(),
-                        value.clone(),
-                    );
-                    catalogs.insert(
-                        "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
-                            .to_string(),
-                        value,
-                    );
+    impl<'a> ValidatorCase<'a> {
+        fn catalogs(&self) -> HashMap<String, Value> {
+            let mut catalogs = HashMap::new();
+            if let Some(paths) = self.0.get("catalogPaths").and_then(Yaml::as_sequence) {
+                for path in paths.iter().filter_map(Yaml::as_str) {
+                    if path.contains("v0_9") || path.contains("v09") {
+                        continue;
+                    }
+                    let value: Value = if path.contains("basic/v1/catalog.json") {
+                        serde_json::from_str(include_str!("data/basic_catalog_v1.json")).unwrap()
+                    } else if let Some(file) = path.rsplit('/').next() {
+                        let full = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("tests/data")
+                            .join(file);
+                        if !full.exists() {
+                            continue;
+                        }
+                        serde_json::from_str(&std::fs::read_to_string(full).unwrap()).unwrap()
+                    } else {
+                        continue;
+                    };
+                    let id = value
+                        .get("catalogId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("basic")
+                        .to_string();
+                    catalogs.insert(id, value.clone());
+                    if path.contains("basic/v1/catalog.json") {
+                        catalogs.insert(
+                            "https://a2ui.org/catalogs/basic/v1/catalog.json".to_string(),
+                            value.clone(),
+                        );
+                        catalogs.insert(
+                            "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+                                .to_string(),
+                            value,
+                        );
+                    }
                 }
             }
-        }
-        if let Some(catalog) = case.get("catalog") {
-            let mut value = serde_json::to_value(catalog).unwrap();
-            if value.get("catalogId").is_none() {
-                value["catalogId"] = Value::String("case".to_string());
+            if let Some(catalog) = self.0.get("catalog") {
+                let mut value = serde_json::to_value(catalog).unwrap();
+                if value.get("catalogId").is_none() {
+                    value["catalogId"] = Value::String("case".to_string());
+                }
+                if value.get("protocolVersion").is_none() {
+                    value["protocolVersion"] = Value::String("1.0".to_string());
+                }
+                catalogs.insert(value["catalogId"].as_str().unwrap().to_string(), value);
             }
-            if value.get("protocolVersion").is_none() {
-                value["protocolVersion"] = Value::String("1.0".to_string());
-            }
-            catalogs.insert(value["catalogId"].as_str().unwrap().to_string(), value);
+            catalogs
         }
-        catalogs
     }
 
     #[test]
@@ -109,7 +107,7 @@ mod tests {
                 continue;
             }
             eprintln!("case: {name}");
-            let catalogs = catalogs_for_case(case);
+            let catalogs = ValidatorCase(case).catalogs();
             if catalogs.is_empty() {
                 skipped += 1;
                 continue;
@@ -469,11 +467,11 @@ mod tests {
                 if let Some(expected_components) = surface_expect.get("components") {
                     let expected_components: Value =
                         serde_json::to_value(expected_components).unwrap();
-                    let actual_components = serde_json::to_value(&actual.components).unwrap();
-                    if !components_contain(&actual_components, &expected_components) {
+                    if !actual.components_contain(&expected_components) {
+                        let actual_components = serde_json::to_value(&actual.components).unwrap();
                         failures.push(format!(
-                        "{name}\nsurface {id} components:\nexpected {expected_components}\nactual {actual_components}"
-                    ));
+                            "{name}\nsurface {id} components:\nexpected {expected_components}\nactual {actual_components}"
+                        ));
                     }
                 }
                 if let Some(expected_data) = surface_expect.get("dataModel") {
@@ -495,37 +493,5 @@ mod tests {
                 failures.join("\n\n")
             );
         }
-    }
-
-    fn components_contain(actual: &Value, expected: &Value) -> bool {
-        let Some(expected) = expected.as_array() else {
-            return actual == expected;
-        };
-        let Some(actual) = actual.as_array() else {
-            return false;
-        };
-        expected.iter().all(|expected_component| {
-            let id = expected_component.get("id").and_then(Value::as_str);
-            actual.iter().any(|actual_component| {
-                id.is_none() || actual_component.get("id").and_then(Value::as_str) == id
-            }) && actual.iter().any(|actual_component| {
-                (id.is_none() || actual_component.get("id").and_then(Value::as_str) == id)
-                    && expected_component.as_object().is_some_and(|expected_map| {
-                        actual_component.as_object().is_some_and(|actual_map| {
-                            expected_map.iter().all(|(key, value)| {
-                                actual_map.get(key).is_some_and(|actual| {
-                                    if value.is_object() {
-                                        actual.as_object().is_some_and(|actual| {
-                                            actual == value.as_object().unwrap()
-                                        })
-                                    } else {
-                                        actual == value
-                                    }
-                                })
-                            })
-                        })
-                    })
-            })
-        })
     }
 }

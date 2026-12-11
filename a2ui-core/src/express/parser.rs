@@ -16,7 +16,7 @@ pub fn parse(source: &str) -> Result<Program, ExpressError> {
     } else {
         source
     };
-    let tokens = tokenize(source)?;
+    let tokens = Lexer::new(source).tokenize()?;
     let mut parser = Parser {
         source,
         tokens,
@@ -41,383 +41,412 @@ struct Token {
     span: Span,
 }
 
-fn tokenize(source: &str) -> Result<Vec<Token>, ExpressError> {
-    let chars: Vec<(usize, char)> = source.char_indices().collect();
-    let mut tokens = Vec::new();
-    let mut i = 0usize;
+struct Lexer<'a> {
+    source: &'a str,
+    chars: Vec<(usize, char)>,
+    index: usize,
+}
 
-    while i < chars.len() {
-        let (offset, character) = chars[i];
-
-        if character.is_whitespace() || character == ';' {
-            i += 1;
-            continue;
+impl<'a> Lexer<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            chars: source.char_indices().collect(),
+            index: 0,
         }
+    }
 
-        if character == '#' || (character == '-' && i + 1 < chars.len() && chars[i + 1].1 == '-') {
-            while i < chars.len() && chars[i].1 != '\n' {
-                i += 1;
+    fn tokenize(mut self) -> Result<Vec<Token>, ExpressError> {
+        let mut tokens = Vec::new();
+
+        while self.index < self.chars.len() {
+            let (offset, character) = self.chars[self.index];
+
+            if character.is_whitespace() || character == ';' {
+                self.index += 1;
+                continue;
             }
-            continue;
-        }
 
-        if character == '/' && i + 1 < chars.len() {
-            match chars[i + 1].1 {
-                '/' => {
-                    while i < chars.len() && chars[i].1 != '\n' {
-                        i += 1;
-                    }
-                    continue;
+            if character == '#'
+                || (character == '-'
+                    && self.index + 1 < self.chars.len()
+                    && self.chars[self.index + 1].1 == '-')
+            {
+                while self.index < self.chars.len() && self.chars[self.index].1 != '\n' {
+                    self.index += 1;
                 }
-                '*' => {
-                    i += 2;
-                    let mut closed = false;
-                    while i + 1 < chars.len() {
-                        if chars[i].1 == '*' && chars[i + 1].1 == '/' {
-                            i += 2;
-                            closed = true;
-                            break;
+                continue;
+            }
+
+            if character == '/' && self.index + 1 < self.chars.len() {
+                match self.chars[self.index + 1].1 {
+                    '/' => {
+                        while self.index < self.chars.len() && self.chars[self.index].1 != '\n' {
+                            self.index += 1;
                         }
-                        i += 1;
+                        continue;
                     }
-                    if !closed {
-                        return Err(ExpressError::parse("unterminated block comment")
-                            .at(source, (offset, source.len())));
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
-        if character == '"' && i + 2 < chars.len() && chars[i + 1].1 == '"' && chars[i + 2].1 == '"'
-        {
-            let (value, next) = read_triple_string(source, &chars, i)?;
-            tokens.push(Token {
-                kind: TokenKind::String(value),
-                span: Span::new(offset, char_offset(&chars, next, source.len())),
-            });
-            i = next;
-            continue;
-        }
-
-        if character == '"' || character == '\'' {
-            let (value, next) = read_string(source, &chars, i, character, false)?;
-            tokens.push(Token {
-                kind: TokenKind::String(value),
-                span: Span::new(offset, char_offset(&chars, next, source.len())),
-            });
-            i = next;
-            continue;
-        }
-
-        if character == 'r' && i + 1 < chars.len() && chars[i + 1].1 == '"' {
-            let (value, next) = read_string(source, &chars, i + 1, '"', true)?;
-            tokens.push(Token {
-                kind: TokenKind::String(value),
-                span: Span::new(offset, char_offset(&chars, next, source.len())),
-            });
-            i = next;
-            continue;
-        }
-
-        if character == '$' {
-            let start = i;
-            i += 1;
-            let mut path = String::new();
-            while i < chars.len() {
-                let next = chars[i].1;
-                if next.is_alphanumeric() || next == '_' || next == '/' {
-                    path.push(next);
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            while path.ends_with('/') {
-                let mut next = i;
-                while next < chars.len() && chars[next].1.is_whitespace() {
-                    next += 1;
-                }
-                let mut lookahead = next;
-                while lookahead < chars.len()
-                    && (chars[lookahead].1.is_alphanumeric() || chars[lookahead].1 == '_')
-                {
-                    lookahead += 1;
-                }
-                while lookahead < chars.len() && chars[lookahead].1.is_whitespace() {
-                    lookahead += 1;
-                }
-                if lookahead < chars.len() && chars[lookahead].1 == '=' {
-                    break;
-                }
-                if next < chars.len() && (chars[next].1.is_alphanumeric() || chars[next].1 == '_') {
-                    i = next;
-                    while i < chars.len() {
-                        let ch = chars[i].1;
-                        if ch.is_alphanumeric() || ch == '_' || ch == '/' {
-                            path.push(ch);
-                            i += 1;
-                        } else {
-                            break;
+                    '*' => {
+                        self.index += 2;
+                        let mut closed = false;
+                        while self.index + 1 < self.chars.len() {
+                            if self.chars[self.index].1 == '*'
+                                && self.chars[self.index + 1].1 == '/'
+                            {
+                                self.index += 2;
+                                closed = true;
+                                break;
+                            }
+                            self.index += 1;
                         }
+                        if !closed {
+                            return Err(ExpressError::parse("unterminated block comment")
+                                .at(self.source, (offset, self.source.len())));
+                        }
+                        continue;
                     }
-                } else {
-                    break;
+                    _ => {}
                 }
             }
-            tokens.push(Token {
-                kind: TokenKind::Path(path),
-                span: Span::new(offset, char_offset(&chars, i, source.len())),
-            });
-            let _ = start;
-            continue;
-        }
 
-        if is_number_start(&chars, i) {
-            let start = i;
-            let mut text = String::new();
-            if chars[i].1 == '+' || chars[i].1 == '-' {
-                text.push(chars[i].1);
-                i += 1;
+            if character == '"'
+                && self.index + 2 < self.chars.len()
+                && self.chars[self.index + 1].1 == '"'
+                && self.chars[self.index + 2].1 == '"'
+            {
+                let value = self.read_triple_string()?;
+                tokens.push(Token {
+                    kind: TokenKind::String(value),
+                    span: Span::new(offset, self.char_offset(self.index)),
+                });
+                continue;
             }
-            let mut seen_dot = false;
-            while i < chars.len() {
-                let next = chars[i].1;
-                if next.is_ascii_digit() {
-                    text.push(next);
-                    i += 1;
-                } else if next == '.' && !seen_dot {
-                    seen_dot = true;
-                    text.push(next);
-                    i += 1;
-                } else {
-                    break;
-                }
+
+            if character == '"' || character == '\'' {
+                let value = self.read_string(character, false)?;
+                tokens.push(Token {
+                    kind: TokenKind::String(value),
+                    span: Span::new(offset, self.char_offset(self.index)),
+                });
+                continue;
             }
-            if i < chars.len() && (chars[i].1 == 'e' || chars[i].1 == 'E') {
-                text.push(chars[i].1);
-                i += 1;
-                if i < chars.len() && (chars[i].1 == '+' || chars[i].1 == '-') {
-                    text.push(chars[i].1);
-                    i += 1;
-                }
-                while i < chars.len() && chars[i].1.is_ascii_digit() {
-                    text.push(chars[i].1);
-                    i += 1;
-                }
+
+            if character == 'r'
+                && self.index + 1 < self.chars.len()
+                && self.chars[self.index + 1].1 == '"'
+            {
+                self.index += 1;
+                let value = self.read_string('"', true)?;
+                tokens.push(Token {
+                    kind: TokenKind::String(value),
+                    span: Span::new(offset, self.char_offset(self.index)),
+                });
+                continue;
             }
-            let value = match text.parse::<i64>() {
-                Ok(integer)
-                    if !text.contains('.') && !text.contains('e') && !text.contains('E') =>
-                {
-                    serde_json::Number::from(integer)
-                }
-                _ => {
-                    let float: f64 = text.parse().map_err(|_| {
-                        ExpressError::parse(format!("invalid number literal {text:?}"))
-                            .at(source, (offset, char_offset(&chars, i, source.len())))
-                    })?;
-                    if !float.is_finite() {
-                        return Err(ExpressError::parse(format!(
-                            "number literal {text:?} is outside the range of a double"
-                        ))
-                        .at(source, (offset, char_offset(&chars, i, source.len()))));
-                    }
-                    let number = serde_json::Number::from_f64(float).ok_or_else(|| {
-                        ExpressError::parse(format!(
-                            "number literal {text:?} is outside the range of a double"
-                        ))
-                        .at(source, (offset, char_offset(&chars, i, source.len())))
-                    })?;
-                    if matches!(float.fract().classify(), std::num::FpCategory::Zero)
-                        && float >= i64::MIN as f64
-                        && float <= i64::MAX as f64
-                    {
-                        serde_json::Number::from(float as i64)
+
+            if character == '$' {
+                self.index += 1;
+                let mut path = String::new();
+                while self.index < self.chars.len() {
+                    let next = self.chars[self.index].1;
+                    if next.is_alphanumeric() || next == '_' || next == '/' {
+                        path.push(next);
+                        self.index += 1;
                     } else {
-                        number
+                        break;
                     }
                 }
-            };
-            tokens.push(Token {
-                kind: TokenKind::Number(value),
-                span: Span::new(offset, char_offset(&chars, i, source.len())),
-            });
-            let _ = start;
-            continue;
+                while path.ends_with('/') {
+                    let mut next = self.index;
+                    while next < self.chars.len() && self.chars[next].1.is_whitespace() {
+                        next += 1;
+                    }
+                    let mut lookahead = next;
+                    while lookahead < self.chars.len()
+                        && (self.chars[lookahead].1.is_alphanumeric()
+                            || self.chars[lookahead].1 == '_')
+                    {
+                        lookahead += 1;
+                    }
+                    while lookahead < self.chars.len() && self.chars[lookahead].1.is_whitespace() {
+                        lookahead += 1;
+                    }
+                    if lookahead < self.chars.len() && self.chars[lookahead].1 == '=' {
+                        break;
+                    }
+                    if next < self.chars.len()
+                        && (self.chars[next].1.is_alphanumeric() || self.chars[next].1 == '_')
+                    {
+                        self.index = next;
+                        while self.index < self.chars.len() {
+                            let ch = self.chars[self.index].1;
+                            if ch.is_alphanumeric() || ch == '_' || ch == '/' {
+                                path.push(ch);
+                                self.index += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Path(path),
+                    span: Span::new(offset, self.char_offset(self.index)),
+                });
+                continue;
+            }
+
+            if self.is_number_start() {
+                let mut text = String::new();
+                if self.chars[self.index].1 == '+' || self.chars[self.index].1 == '-' {
+                    text.push(self.chars[self.index].1);
+                    self.index += 1;
+                }
+                let mut seen_dot = false;
+                while self.index < self.chars.len() {
+                    let next = self.chars[self.index].1;
+                    if next.is_ascii_digit() {
+                        text.push(next);
+                        self.index += 1;
+                    } else if next == '.' && !seen_dot {
+                        seen_dot = true;
+                        text.push(next);
+                        self.index += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.index < self.chars.len()
+                    && (self.chars[self.index].1 == 'e' || self.chars[self.index].1 == 'E')
+                {
+                    text.push(self.chars[self.index].1);
+                    self.index += 1;
+                    if self.index < self.chars.len()
+                        && (self.chars[self.index].1 == '+' || self.chars[self.index].1 == '-')
+                    {
+                        text.push(self.chars[self.index].1);
+                        self.index += 1;
+                    }
+                    while self.index < self.chars.len() && self.chars[self.index].1.is_ascii_digit()
+                    {
+                        text.push(self.chars[self.index].1);
+                        self.index += 1;
+                    }
+                }
+                let value = match text.parse::<i64>() {
+                    Ok(integer)
+                        if !text.contains('.') && !text.contains('e') && !text.contains('E') =>
+                    {
+                        serde_json::Number::from(integer)
+                    }
+                    _ => {
+                        let float: f64 = text.parse().map_err(|_| {
+                            ExpressError::parse(format!("invalid number literal {text:?}"))
+                                .at(self.source, (offset, self.char_offset(self.index)))
+                        })?;
+                        if !float.is_finite() {
+                            return Err(ExpressError::parse(format!(
+                                "number literal {text:?} is outside the range of a double"
+                            ))
+                            .at(self.source, (offset, self.char_offset(self.index))));
+                        }
+                        let number = serde_json::Number::from_f64(float).ok_or_else(|| {
+                            ExpressError::parse(format!(
+                                "number literal {text:?} is outside the range of a double"
+                            ))
+                            .at(self.source, (offset, self.char_offset(self.index)))
+                        })?;
+                        if matches!(float.fract().classify(), std::num::FpCategory::Zero)
+                            && float >= i64::MIN as f64
+                            && float <= i64::MAX as f64
+                        {
+                            serde_json::Number::from(float as i64)
+                        } else {
+                            number
+                        }
+                    }
+                };
+                tokens.push(Token {
+                    kind: TokenKind::Number(value),
+                    span: Span::new(offset, self.char_offset(self.index)),
+                });
+                continue;
+            }
+
+            if self.is_ident_start() {
+                let start = self.index;
+                self.index += 1;
+                while self.index < self.chars.len() && self.is_ident_continue_at(self.index) {
+                    self.index += 1;
+                }
+                let mut ident: String = self.chars[start..self.index]
+                    .iter()
+                    .map(|(_, c)| *c)
+                    .collect();
+                while ident.ends_with('_') {
+                    let mut next = self.index;
+                    while next < self.chars.len() && self.chars[next].1.is_whitespace() {
+                        next += 1;
+                    }
+                    if next < self.chars.len() && self.is_ident_continue_at(next) {
+                        self.index = next;
+                        while self.index < self.chars.len() && self.is_ident_continue_at(self.index)
+                        {
+                            ident.push(self.chars[self.index].1);
+                            self.index += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Ident(ident),
+                    span: Span::new(offset, self.char_offset(self.index)),
+                });
+                continue;
+            }
+
+            if "()[]{},:?=".contains(character) {
+                tokens.push(Token {
+                    kind: TokenKind::Punct(character),
+                    span: Span::new(offset, self.char_offset(self.index + 1)),
+                });
+                self.index += 1;
+                continue;
+            }
+
+            return Err(
+                ExpressError::parse(format!("unexpected character {character:?}"))
+                    .at(self.source, (offset, self.char_offset(self.index + 1))),
+            );
         }
 
-        if is_ident_start(character) {
-            let start = i;
-            i += 1;
-            while i < chars.len() && is_ident_continue(chars[i].1) {
-                i += 1;
-            }
-            let mut ident: String = chars[start..i].iter().map(|(_, c)| *c).collect();
-            // Upstream repairs a token split across a line break: a trailing
-            // underscore or path slash continues on the next line.
-            while ident.ends_with('_') {
-                let mut next = i;
-                while next < chars.len() && chars[next].1.is_whitespace() {
-                    next += 1;
+        tokens.push(Token {
+            kind: TokenKind::Eof,
+            span: Span::new(self.source.len(), self.source.len()),
+        });
+        Ok(tokens)
+    }
+
+    fn read_string(&mut self, quote: char, raw: bool) -> Result<String, ExpressError> {
+        let start = self.chars[self.index].0;
+        self.index += 1;
+        let mut value = String::new();
+        while self.index < self.chars.len() {
+            let character = self.chars[self.index].1;
+            if character == quote {
+                if !raw {
+                    value = value
+                        .trim_start_matches(['\n', '\r'])
+                        .trim_end_matches(['\n', '\r'])
+                        .to_string();
                 }
-                if next < chars.len() && is_ident_continue(chars[next].1) {
-                    i = next;
-                    while i < chars.len() && is_ident_continue(chars[i].1) {
-                        ident.push(chars[i].1);
-                        i += 1;
-                    }
-                } else {
+                self.index += 1;
+                return Ok(value);
+            }
+            if character == '\n' && !raw {
+                value.push('\n');
+                self.index += 1;
+                continue;
+            }
+            if character == '\\' && !raw {
+                self.index += 1;
+                if self.index >= self.chars.len() {
                     break;
                 }
-            }
-            tokens.push(Token {
-                kind: TokenKind::Ident(ident),
-                span: Span::new(offset, char_offset(&chars, i, source.len())),
-            });
-            continue;
-        }
-
-        if "()[]{},:?=".contains(character) {
-            tokens.push(Token {
-                kind: TokenKind::Punct(character),
-                span: Span::new(offset, char_offset(&chars, i + 1, source.len())),
-            });
-            i += 1;
-            continue;
-        }
-
-        return Err(
-            ExpressError::parse(format!("unexpected character {character:?}"))
-                .at(source, (offset, char_offset(&chars, i + 1, source.len()))),
-        );
-    }
-
-    tokens.push(Token {
-        kind: TokenKind::Eof,
-        span: Span::new(source.len(), source.len()),
-    });
-    Ok(tokens)
-}
-
-fn read_string(
-    source: &str,
-    chars: &[(usize, char)],
-    mut i: usize,
-    quote: char,
-    raw: bool,
-) -> Result<(String, usize), ExpressError> {
-    let start = chars[i].0;
-    i += 1;
-    let mut value = String::new();
-    while i < chars.len() {
-        let character = chars[i].1;
-        if character == quote {
-            if !raw {
-                value = value
-                    .trim_start_matches(['\n', '\r'])
-                    .trim_end_matches(['\n', '\r'])
-                    .to_string();
-            }
-            return Ok((value, i + 1));
-        }
-        if character == '\n' && !raw {
-            // Upstream repairs raw line breaks at the edges of a standard
-            // double-quoted string; accept them inside as a newline.
-            value.push('\n');
-            i += 1;
-            continue;
-        }
-        if character == '\\' && !raw {
-            i += 1;
-            if i >= chars.len() {
-                break;
-            }
-            let escaped = chars[i].1;
-            match escaped {
-                'n' => value.push('\n'),
-                't' => value.push('\t'),
-                'r' => value.push('\r'),
-                'b' => value.push('\u{0008}'),
-                'f' => value.push('\u{000c}'),
-                '\\' => value.push('\\'),
-                '"' => value.push('"'),
-                '\'' => value.push('\''),
-                '/' => value.push('/'),
-                'u' => {
-                    let mut hex = String::new();
-                    i += 1;
-                    while i < chars.len() && hex.len() < 4 {
-                        hex.push(chars[i].1);
-                        i += 1;
+                let escaped = self.chars[self.index].1;
+                match escaped {
+                    'n' => value.push('\n'),
+                    't' => value.push('\t'),
+                    'r' => value.push('\r'),
+                    'b' => value.push('\u{0008}'),
+                    'f' => value.push('\u{000c}'),
+                    '\\' => value.push('\\'),
+                    '"' => value.push('"'),
+                    '\'' => value.push('\''),
+                    '/' => value.push('/'),
+                    'u' => {
+                        let mut hex = String::new();
+                        self.index += 1;
+                        while self.index < self.chars.len() && hex.len() < 4 {
+                            hex.push(self.chars[self.index].1);
+                            self.index += 1;
+                        }
+                        let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                            ExpressError::parse("invalid \\u escape")
+                                .at(self.source, (start, start + 1))
+                        })?;
+                        value.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        continue;
                     }
-                    let code = u32::from_str_radix(&hex, 16).map_err(|_| {
-                        ExpressError::parse("invalid \\u escape").at(source, (start, start + 1))
-                    })?;
-                    value.push(char::from_u32(code).unwrap_or('\u{fffd}'));
-                    continue;
+                    other => value.push(other),
                 }
-                other => value.push(other),
+                self.index += 1;
+                continue;
             }
-            i += 1;
-            continue;
+            value.push(character);
+            self.index += 1;
         }
-        value.push(character);
-        i += 1;
+        Err(ExpressError::parse("unterminated string literal")
+            .at(self.source, (start, self.source.len())))
     }
-    Err(ExpressError::parse("unterminated string literal").at(source, (start, source.len())))
-}
 
-fn read_triple_string(
-    source: &str,
-    chars: &[(usize, char)],
-    mut i: usize,
-) -> Result<(String, usize), ExpressError> {
-    let start = chars[i].0;
-    i += 3;
-    let mut value = String::new();
-    while i + 2 < chars.len() {
-        if chars[i].1 == '"' && chars[i + 1].1 == '"' && chars[i + 2].1 == '"' {
-            return Ok((value, i + 3));
+    fn read_triple_string(&mut self) -> Result<String, ExpressError> {
+        let start = self.chars[self.index].0;
+        self.index += 3;
+        let mut value = String::new();
+        while self.index + 2 < self.chars.len() {
+            if self.chars[self.index].1 == '"'
+                && self.chars[self.index + 1].1 == '"'
+                && self.chars[self.index + 2].1 == '"'
+            {
+                self.index += 3;
+                return Ok(value);
+            }
+            value.push(self.chars[self.index].1);
+            self.index += 1;
         }
-        value.push(chars[i].1);
-        i += 1;
+        Err(ExpressError::parse("unterminated triple-quoted string")
+            .at(self.source, (start, self.source.len())))
     }
-    Err(ExpressError::parse("unterminated triple-quoted string").at(source, (start, source.len())))
-}
 
-fn is_ident_start(character: char) -> bool {
-    character == '_' || character == '@' || character.is_alphabetic() || !character.is_ascii()
-}
-
-fn is_ident_continue(character: char) -> bool {
-    character == '_' || character == '@' || character.is_alphanumeric() || !character.is_ascii()
-}
-
-fn is_number_start(chars: &[(usize, char)], i: usize) -> bool {
-    let character = chars[i].1;
-    if character.is_ascii_digit() {
-        return true;
+    fn is_ident_start(&self) -> bool {
+        let character = self.chars[self.index].1;
+        character == '_' || character == '@' || character.is_alphabetic() || !character.is_ascii()
     }
-    if character == '.' {
-        return i + 1 < chars.len() && chars[i + 1].1.is_ascii_digit();
-    }
-    if character == '+' || character == '-' {
-        return i + 1 < chars.len()
-            && (chars[i + 1].1.is_ascii_digit()
-                || (chars[i + 1].1 == '.'
-                    && i + 2 < chars.len()
-                    && chars[i + 2].1.is_ascii_digit()));
-    }
-    false
-}
 
-fn char_offset(chars: &[(usize, char)], index: usize, fallback: usize) -> usize {
-    chars
-        .get(index)
-        .map(|(offset, _)| *offset)
-        .unwrap_or(fallback)
+    fn is_ident_continue_at(&self, index: usize) -> bool {
+        let character = self.chars[index].1;
+        character == '_' || character == '@' || character.is_alphanumeric() || !character.is_ascii()
+    }
+
+    fn is_number_start(&self) -> bool {
+        let character = self.chars[self.index].1;
+        if character.is_ascii_digit() {
+            return true;
+        }
+        if character == '.' {
+            return self.index + 1 < self.chars.len()
+                && self.chars[self.index + 1].1.is_ascii_digit();
+        }
+        if character == '+' || character == '-' {
+            return self.index + 1 < self.chars.len()
+                && (self.chars[self.index + 1].1.is_ascii_digit()
+                    || (self.chars[self.index + 1].1 == '.'
+                        && self.index + 2 < self.chars.len()
+                        && self.chars[self.index + 2].1.is_ascii_digit()));
+        }
+        false
+    }
+
+    fn char_offset(&self, index: usize) -> usize {
+        self.chars
+            .get(index)
+            .map(|(offset, _)| *offset)
+            .unwrap_or(self.source.len())
+    }
 }
 
 struct Parser<'a> {

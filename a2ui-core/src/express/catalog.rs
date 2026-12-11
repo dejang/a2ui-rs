@@ -41,20 +41,30 @@ pub struct ComponentDef {
 }
 
 impl ComponentDef {
-    /// The ordered positional signature, e.g. `Text(text, variant)`.
     pub fn signature(&self) -> String {
-        let names: Vec<String> = self
-            .properties
-            .iter()
-            .map(|property| {
-                if property.required {
-                    property.name.clone()
-                } else {
-                    format!("{}?", property.name)
-                }
-            })
-            .collect();
-        format!("{}({})", self.name, names.join(", "))
+        format_signature(&self.name, &self.properties)
+    }
+
+    fn from_schema(catalog_id: &str, name: &str, schema: &Value) -> Self {
+        let mut required: BTreeSet<String> = BTreeSet::new();
+        let mut properties = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        collect_properties(schema, &mut properties, &mut required, &mut seen);
+        for property in &mut properties {
+            property.required = required.contains(&property.name);
+        }
+
+        Self {
+            name: name.to_string(),
+            catalog_id: catalog_id.to_string(),
+            description: schema
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            properties,
+            required,
+            checkable: has_checkable(schema),
+        }
     }
 
     /// Catalog properties in document order (the positional argument order).
@@ -84,18 +94,62 @@ pub struct FunctionDef {
 
 impl FunctionDef {
     pub fn signature(&self) -> String {
-        let names: Vec<String> = self
-            .args
-            .iter()
-            .map(|arg| {
-                if arg.required {
-                    arg.name.clone()
-                } else {
-                    format!("{}?", arg.name)
-                }
+        format_signature(&self.name, &self.args)
+    }
+
+    fn from_schema(catalog_id: &str, name: &str, schema: &Value) -> Self {
+        let args_schema = schema
+            .get("properties")
+            .and_then(|properties| properties.get("args"));
+        let required: BTreeSet<String> = args_schema
+            .and_then(|args| args.get("required"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
             })
-            .collect();
-        format!("{}({})", self.name, names.join(", "))
+            .unwrap_or_default();
+
+        let mut args = Vec::new();
+        if let Some(map) = args_schema
+            .and_then(|args| args.get("properties"))
+            .and_then(Value::as_object)
+        {
+            for (arg_name, arg_schema) in map {
+                args.push(PropertyDef {
+                    name: arg_name.clone(),
+                    kind: property_kind(arg_schema),
+                    required: required.contains(arg_name),
+                    schema: arg_schema.clone(),
+                });
+            }
+        }
+
+        Self {
+            name: name.to_string(),
+            catalog_id: catalog_id.to_string(),
+            description: schema
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            args,
+            required,
+            return_type: schema
+                .get("returnType")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            allowed_callers: schema
+                .get("allowedCallers")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            requires_user_activation: schema
+                .get("requiresUserActivation")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
     }
 }
 
@@ -132,14 +186,14 @@ impl CatalogView {
         let mut components = Vec::new();
         if let Some(map) = raw.get("components").and_then(Value::as_object) {
             for (name, schema) in map {
-                components.push(parse_component(&catalog_id, name, schema)?);
+                components.push(ComponentDef::from_schema(&catalog_id, name, schema));
             }
         }
 
         let mut functions = Vec::new();
         if let Some(map) = raw.get("functions").and_then(Value::as_object) {
             for (name, schema) in map {
-                functions.push(parse_function(&catalog_id, name, schema));
+                functions.push(FunctionDef::from_schema(&catalog_id, name, schema));
             }
         }
 
@@ -223,90 +277,70 @@ impl CatalogSet {
             .any(|catalog| catalog.function(name).is_some())
     }
 
-    /// Resolve a component name, honoring an explicit catalog override.
     pub fn component(
         &self,
         name: &str,
         catalog_id: Option<&str>,
     ) -> Result<&ComponentDef, ExpressError> {
-        if let Some(id) = catalog_id {
-            let catalog = self
-                .catalog(id)
-                .ok_or_else(|| ExpressError::validation(format!("unknown catalogId {id:?}")))?;
-            return catalog.component(name).ok_or_else(|| {
-                ExpressError::validation(format!(
-                    "component {name:?} is not declared in catalog {id:?}"
-                ))
-            });
-        }
-        let matches: Vec<&ComponentDef> = self
-            .catalogs
-            .iter()
-            .filter_map(|catalog| catalog.component(name))
-            .collect();
-        match matches.as_slice() {
-            [component] => Ok(component),
-            [] => Err(ExpressError::validation(format!(
-                "unknown component {name:?}"
-            ))),
-            _ => Err(ExpressError::validation(format!(
-                "component {name:?} is declared in multiple catalogs; add catalogId=..."
-            ))),
-        }
+        self.resolve_entry("component", name, catalog_id, |catalog| {
+            catalog.component(name)
+        })
     }
 
-    /// Resolve a function name, honoring an explicit catalog override.
     pub fn function(
         &self,
         name: &str,
         catalog_id: Option<&str>,
     ) -> Result<&FunctionDef, ExpressError> {
+        self.resolve_entry("function", name, catalog_id, |catalog| {
+            catalog.function(name)
+        })
+    }
+
+    pub fn component_names(&self) -> Vec<String> {
+        self.collect_names(|catalog| catalog.components.iter().map(|c| c.name.as_str()))
+    }
+
+    pub fn function_names(&self) -> Vec<String> {
+        self.collect_names(|catalog| catalog.functions.iter().map(|f| f.name.as_str()))
+    }
+
+    fn resolve_entry<'a, T>(
+        &'a self,
+        kind: &str,
+        name: &str,
+        catalog_id: Option<&str>,
+        lookup: impl Fn(&'a CatalogView) -> Option<&'a T>,
+    ) -> Result<&'a T, ExpressError> {
         if let Some(id) = catalog_id {
             let catalog = self
                 .catalog(id)
                 .ok_or_else(|| ExpressError::validation(format!("unknown catalogId {id:?}")))?;
-            return catalog.function(name).ok_or_else(|| {
+            return lookup(catalog).ok_or_else(|| {
                 ExpressError::validation(format!(
-                    "function {name:?} is not declared in catalog {id:?}"
+                    "{kind} {name:?} is not declared in catalog {id:?}"
                 ))
             });
         }
-        let matches: Vec<&FunctionDef> = self
-            .catalogs
-            .iter()
-            .filter_map(|catalog| catalog.function(name))
-            .collect();
-        match matches.as_slice() {
-            [function] => Ok(function),
-            [] => Err(ExpressError::validation(format!(
-                "unknown function {name:?}"
-            ))),
-            _ => Err(ExpressError::validation(format!(
-                "function {name:?} is declared in multiple catalogs; add catalogId=..."
+        let mut matches = self.catalogs.iter().filter_map(lookup);
+        match (matches.next(), matches.next()) {
+            (Some(found), None) => Ok(found),
+            (None, _) => Err(ExpressError::validation(format!("unknown {kind} {name:?}"))),
+            (Some(_), Some(_)) => Err(ExpressError::validation(format!(
+                "{kind} {name:?} is declared in multiple catalogs; add catalogId=..."
             ))),
         }
     }
 
-    /// All component names, de-duplicated, for prompt generation.
-    pub fn component_names(&self) -> Vec<String> {
+    fn collect_names<'a, I>(&'a self, extract: impl Fn(&'a CatalogView) -> I) -> Vec<String>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
         let mut names = BTreeSet::new();
         for catalog in &self.catalogs {
-            for component in &catalog.components {
-                names.insert(component.name.clone());
-            }
+            names.extend(extract(catalog));
         }
-        names.into_iter().collect()
-    }
-
-    /// All function names, de-duplicated, for prompt generation.
-    pub fn function_names(&self) -> Vec<String> {
-        let mut names = BTreeSet::new();
-        for catalog in &self.catalogs {
-            for function in &catalog.functions {
-                names.insert(function.name.clone());
-            }
-        }
-        names.into_iter().collect()
+        names.into_iter().map(str::to_string).collect()
     }
 
     /// The catalog ID to use as the surface default: the only catalog, or the
@@ -330,30 +364,35 @@ impl CatalogSet {
     }
 }
 
-fn parse_component(
-    catalog_id: &str,
-    name: &str,
-    schema: &Value,
-) -> Result<ComponentDef, ExpressError> {
-    let mut required: BTreeSet<String> = BTreeSet::new();
-    let mut properties = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    collect_properties(schema, &mut properties, &mut required, &mut seen);
-    for property in &mut properties {
-        property.required = required.contains(&property.name);
+pub(crate) trait SignatureParam {
+    fn param_name(&self) -> &str;
+    fn is_required(&self) -> bool;
+}
+
+impl SignatureParam for PropertyDef {
+    fn param_name(&self) -> &str {
+        &self.name
     }
 
-    Ok(ComponentDef {
-        name: name.to_string(),
-        catalog_id: catalog_id.to_string(),
-        description: schema
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        properties,
-        required,
-        checkable: has_checkable(schema),
-    })
+    fn is_required(&self) -> bool {
+        self.required
+    }
+}
+
+pub(crate) fn format_signature(name: &str, params: &[impl SignatureParam]) -> String {
+    let mut out = String::from(name);
+    out.push('(');
+    for (index, param) in params.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(param.param_name());
+        if !param.is_required() {
+            out.push('?');
+        }
+    }
+    out.push(')');
+    out
 }
 
 fn has_checkable(schema: &Value) -> bool {
@@ -411,61 +450,6 @@ fn collect_properties(
                 schema: property_schema.clone(),
             });
         }
-    }
-}
-
-fn parse_function(catalog_id: &str, name: &str, schema: &Value) -> FunctionDef {
-    let args_schema = schema
-        .get("properties")
-        .and_then(|properties| properties.get("args"));
-    let required: BTreeSet<String> = args_schema
-        .and_then(|args| args.get("required"))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut args = Vec::new();
-    if let Some(map) = args_schema
-        .and_then(|args| args.get("properties"))
-        .and_then(Value::as_object)
-    {
-        for (arg_name, arg_schema) in map {
-            args.push(PropertyDef {
-                name: arg_name.clone(),
-                kind: property_kind(arg_schema),
-                required: required.contains(arg_name),
-                schema: arg_schema.clone(),
-            });
-        }
-    }
-
-    FunctionDef {
-        name: name.to_string(),
-        catalog_id: catalog_id.to_string(),
-        description: schema
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        args,
-        required,
-        return_type: schema
-            .get("returnType")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        allowed_callers: schema
-            .get("allowedCallers")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        requires_user_activation: schema
-            .get("requiresUserActivation")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
     }
 }
 
