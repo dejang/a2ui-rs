@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -33,14 +34,30 @@ impl fmt::Display for ValidationError {
 impl std::error::Error for ValidationError {}
 
 /// A reusable JSON Schema validator that holds a compiled schema.
+#[derive(Clone)]
 pub struct SchemaValidator {
-    schema: serde_json::Value,
+    compiled: Result<Arc<jsonschema::Validator>, String>,
 }
 
 impl SchemaValidator {
     /// Create a new validator from a JSON Schema value.
     pub fn new(schema: serde_json::Value) -> Self {
-        Self { schema }
+        let compiled = jsonschema::validator_for(&schema)
+            .map(Arc::new)
+            .map_err(|e| format!("Failed to compile JSON schema: {e}"));
+        Self { compiled }
+    }
+
+    pub fn compile(schema: &serde_json::Value) -> Result<Self, ValidationError> {
+        let validator = jsonschema::validator_for(schema).map_err(|e| ValidationError {
+            code: "SCHEMA_COMPILATION_ERROR".to_string(),
+            surface_id: String::new(),
+            path: "/".to_string(),
+            message: format!("Failed to compile JSON schema: {e}"),
+        })?;
+        Ok(Self {
+            compiled: Ok(Arc::new(validator)),
+        })
     }
 
     /// Validate a JSON value against the compiled schema.
@@ -51,7 +68,18 @@ impl SchemaValidator {
         instance: &serde_json::Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        validate(&self.schema, instance, surface_id)
+        let validator = match &self.compiled {
+            Ok(validator) => validator,
+            Err(message) => {
+                return Err(vec![ValidationError {
+                    code: "SCHEMA_COMPILATION_ERROR".to_string(),
+                    surface_id: surface_id.to_string(),
+                    path: "/".to_string(),
+                    message: message.clone(),
+                }]);
+            }
+        };
+        validate_compiled(validator, instance, surface_id)
     }
 }
 
@@ -82,7 +110,14 @@ pub fn validate(
             }]);
         }
     };
+    validate_compiled(&validator, instance, surface_id)
+}
 
+fn validate_compiled(
+    validator: &jsonschema::Validator,
+    instance: &serde_json::Value,
+    surface_id: &str,
+) -> Result<(), Vec<ValidationError>> {
     let validation_errors: Vec<ValidationError> = validator
         .iter_errors(instance)
         .map(|e| {

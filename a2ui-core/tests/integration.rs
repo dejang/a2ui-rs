@@ -446,4 +446,144 @@ mod tests {
             json!({"id": "chart", "component": "Gauge", "value": 0.5, "@catalogId": "missing"});
         assert!(validate_agent_message_v10_with_catalogs(&broken, &catalogs, "s1").is_err());
     }
+
+    #[test]
+    fn validates_v10_agent_messages_with_reused_registry() {
+        let mut catalog: serde_json::Value = serde_json::from_str(include_str!(
+            "data/conformance/catalogs/simplified_catalog_v1_0.json"
+        ))
+        .unwrap();
+        catalog["components"]["Column"]["allowedChildren"] = json!(["Text"]);
+        let registry = a2ui_core::validation::StableSchemaRegistry::new()
+            .with_catalog(catalog.clone())
+            .unwrap();
+        let parse =
+            |val: serde_json::Value| -> a2ui_types::v10::agent_to_renderer::AgentToRendererMessage {
+                serde_json::from_value(val).unwrap()
+            };
+
+        let valid = parse(
+            json!({ "version": "1.0", "createSurface": { "surfaceId": "s1", "catalogId": "conformance/simplified", "components": [{ "id": "root", "component": "Column", "children": ["g"] }, { "id": "g", "component": "Text", "text": "Hi" }] } }),
+        );
+        let schema_bad = parse(
+            json!({ "version": "1.0", "updateComponents": { "surfaceId": "s2", "components": [{ "id": "t1", "component": "Text" }] } }),
+        );
+        let shape_bad = parse(json!({ "version": "v1.0", "deleteSurface": { "surfaceId": "s3" } }));
+        let comp_bad = parse(
+            json!({ "version": "1.0", "createSurface": { "surfaceId": "s4", "catalogId": "conformance/simplified", "components": [{ "id": "root", "component": "Column", "children": ["c1"] }, { "id": "c1", "component": "Card", "child": "g" }, { "id": "g", "component": "Text", "text": "Hi" }] } }),
+        );
+
+        assert!(validate_agent_message_v10(&valid, &catalog, "s1").is_ok());
+        assert!(validate_agent_message_v10_with_registry(&valid, &registry, "s1").is_ok());
+
+        for (msg, sid, is_validation) in [
+            (&schema_bad, "s2", true),
+            (&shape_bad, "s3", false),
+            (&comp_bad, "s4", true),
+        ] {
+            let direct = validate_agent_message_v10(msg, &catalog, sid).unwrap_err();
+            let reused = validate_agent_message_v10_with_registry(msg, &registry, sid).unwrap_err();
+            if is_validation {
+                match (direct, reused) {
+                    (A2uiError::Validation(e1), A2uiError::Validation(e2)) => assert_eq!(e1, e2),
+                    other => panic!("expected matching Validation errors, got {other:?}"),
+                }
+            } else {
+                assert!(matches!(direct, A2uiError::Other(_)));
+                assert!(matches!(reused, A2uiError::Other(_)));
+            }
+        }
+    }
+
+    #[test]
+    fn validates_v10_with_catalog_registries_and_alias_dedup() {
+        let mut simplified: serde_json::Value = serde_json::from_str(include_str!(
+            "data/conformance/catalogs/simplified_catalog_v1_0.json"
+        ))
+        .unwrap();
+        simplified["components"]["Column"]["allowedChildren"] = json!(["Text", "Gauge"]);
+        let custom: serde_json::Value = serde_json::from_str(include_str!(
+            "data/conformance/catalogs/custom_catalog_v1_0.json"
+        ))
+        .unwrap();
+        let parse =
+            |val: serde_json::Value| -> a2ui_types::v10::agent_to_renderer::AgentToRendererMessage {
+                serde_json::from_value(val).unwrap()
+            };
+
+        let single_ok = parse(
+            json!({ "version": "1.0", "updateComponents": { "surfaceId": "s1", "components": [{ "id": "t1", "component": "Text", "text": "Hi" }] } }),
+        );
+        assert!(matches!(
+            validate_agent_message_v10_with_catalog_registries(
+                &single_ok,
+                &std::collections::HashMap::new(),
+                "s1"
+            ),
+            Err(A2uiError::CatalogNotFound(_))
+        ));
+
+        let base = StableSchemaRegistry::new();
+        let simp_reg = base.clone().with_catalog(simplified.clone()).unwrap();
+        let cust_reg = base.with_catalog(custom).unwrap();
+        let mut regs = std::collections::HashMap::from([
+            ("conformance/simplified".to_string(), simp_reg.clone()),
+            ("alias/simplified".to_string(), simp_reg),
+        ]);
+        assert!(
+            validate_agent_message_v10_with_catalog_registries(&single_ok, &regs, "s1").is_ok()
+        );
+        let single_bad = parse(
+            json!({ "version": "1.0", "updateComponents": { "surfaceId": "s1", "components": [{ "id": "t1", "component": "Text", "@catalogId": "alias/simplified" }] } }),
+        );
+        assert!(matches!(
+            validate_agent_message_v10_with_catalog_registries(&single_bad, &regs, "s1"),
+            Err(A2uiError::Validation(_))
+        ));
+
+        regs.insert("conformance/custom".to_string(), cust_reg);
+        let cross_ok = parse(
+            json!({ "version": "1.0", "createSurface": { "surfaceId": "s2", "components": [
+            { "id": "root", "component": "Column", "children": ["t1", "g1"], "@catalogId": "alias/simplified" },
+            { "id": "t1", "component": "Text", "text": { "@call": "percent", "catalogId": "conformance/custom", "args": { "value": 0.5 } }, "@catalogId": "conformance/simplified" },
+            { "id": "g1", "component": "Gauge", "value": 0.5, "@catalogId": "conformance/custom" }
+        ] } }),
+        );
+        assert!(validate_agent_message_v10_with_catalog_registries(&cross_ok, &regs, "s2").is_ok());
+
+        for bad in [
+            parse(
+                json!({ "version": "1.0", "updateComponents": { "surfaceId": "s2", "components": [{ "id": "g1", "component": "Gauge", "value": "bad", "@catalogId": "conformance/custom" }] } }),
+            ),
+            parse(
+                json!({ "version": "1.0", "updateComponents": { "surfaceId": "s2", "components": [{ "id": "t1", "component": "Text", "text": { "@call": "percent", "catalogId": "conformance/custom", "args": { "value": "bad" } }, "@catalogId": "conformance/simplified" }] } }),
+            ),
+            parse(
+                json!({ "version": "1.0", "createSurface": { "surfaceId": "s2", "components": [{ "id": "root", "component": "Column", "children": ["ch1"], "@catalogId": "conformance/simplified" }, { "id": "ch1", "component": "Chart", "values": [1, 2], "@catalogId": "conformance/custom" }] } }),
+            ),
+        ] {
+            assert!(matches!(
+                validate_agent_message_v10_with_catalog_registries(&bad, &regs, "s2"),
+                Err(A2uiError::Validation(_))
+            ));
+        }
+
+        let alias_cats = std::collections::HashMap::from([
+            ("conformance/simplified".to_string(), simplified.clone()),
+            ("alias/simplified".to_string(), simplified.clone()),
+        ]);
+        assert!(validate_agent_message_v10_with_catalogs(&single_ok, &alias_cats, "s1").is_ok());
+
+        let mixed_cats = std::collections::HashMap::from([
+            ("conformance/simplified".to_string(), simplified),
+            (
+                "corrupt/simplified".to_string(),
+                json!({ "catalogId": "conformance/simplified", "components": "bad" }),
+            ),
+        ]);
+        assert!(matches!(
+            validate_agent_message_v10_with_catalogs(&single_ok, &mixed_cats, "s1"),
+            Err(A2uiError::Validation(_))
+        ));
+    }
 }

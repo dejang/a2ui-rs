@@ -1,4 +1,5 @@
 use a2ui_types::common::SpecVersion;
+pub use a2ui_validation::StableSchemaRegistry;
 
 use crate::error::A2uiError;
 
@@ -120,32 +121,28 @@ impl ParsedClientMessage {
     }
 }
 
-/// Validate a v1.0 agent-to-renderer message against the vendored stable
-/// envelope schema and the supplied catalog.
-pub fn validate_agent_message_v10(
+pub fn validate_agent_message_v10_with_registry(
     msg: &a2ui_types::v10::agent_to_renderer::AgentToRendererMessage,
-    catalog: &serde_json::Value,
+    registry: &StableSchemaRegistry,
     surface_id: &str,
 ) -> Result<(), A2uiError> {
     msg.validate_shape().map_err(A2uiError::Other)?;
     let value = serde_json::to_value(msg).map_err(A2uiError::Serialization)?;
-    let registry = a2ui_validation::StableSchemaRegistry::new()
-        .with_catalog(catalog.clone())
-        .map_err(A2uiError::Validation)?;
-    let catalog = catalog.clone();
+    let registry_catalog_id = registry
+        .catalog()
+        .get("catalogId")
+        .and_then(serde_json::Value::as_str);
     let default = msg
         .create_surface
         .as_ref()
         .and_then(|surface| surface.catalog_id.as_deref());
     registry
-        .validate_agent_to_renderer(
+        .validate_agent_to_renderer_with_registries(
             &value,
             default,
             &|catalog_id| {
-                if catalog_id.is_none()
-                    || catalog_id == catalog.get("catalogId").and_then(|v| v.as_str())
-                {
-                    Some(catalog.clone())
+                if catalog_id.is_none() || catalog_id == registry_catalog_id {
+                    Some(registry.clone())
                 } else {
                     None
                 }
@@ -171,67 +168,73 @@ pub fn validate_agent_message_v10(
     Ok(())
 }
 
-/// Validate a v1.0 agent-to-renderer message against multiple catalogs.
-///
-/// Components and function calls resolve their explicit `@catalogId` /
-/// `catalogId` first, then the surface default, then the only catalog when the
-/// set has exactly one entry.
-pub fn validate_agent_message_v10_with_catalogs(
+/// Validate a v1.0 agent-to-renderer message against the vendored stable
+/// envelope schema and the supplied catalog.
+pub fn validate_agent_message_v10(
     msg: &a2ui_types::v10::agent_to_renderer::AgentToRendererMessage,
-    catalogs: &std::collections::HashMap<String, serde_json::Value>,
+    catalog: &serde_json::Value,
     surface_id: &str,
 ) -> Result<(), A2uiError> {
     msg.validate_shape().map_err(A2uiError::Other)?;
-    if catalogs.is_empty() {
+    let registry = StableSchemaRegistry::new()
+        .with_catalog(catalog.clone())
+        .map_err(A2uiError::Validation)?;
+    validate_agent_message_v10_with_registry(msg, &registry, surface_id)
+}
+
+pub fn validate_agent_message_v10_with_catalog_registries(
+    msg: &a2ui_types::v10::agent_to_renderer::AgentToRendererMessage,
+    registries: &std::collections::HashMap<String, StableSchemaRegistry>,
+    surface_id: &str,
+) -> Result<(), A2uiError> {
+    msg.validate_shape().map_err(A2uiError::Other)?;
+    if registries.is_empty() {
         return Err(A2uiError::CatalogNotFound(
             "no catalogs supplied for validation".to_string(),
         ));
     }
-    for catalog in catalogs.values() {
-        a2ui_validation::StableSchemaRegistry::new()
-            .with_catalog(catalog.clone())
-            .map_err(A2uiError::Validation)?;
-    }
 
     let mut unique_catalogs = std::collections::HashMap::new();
-    for catalog in catalogs.values() {
+    for registry in registries.values() {
+        let catalog = registry.catalog();
         if let Some(id) = catalog.get("catalogId").and_then(|value| value.as_str()) {
             unique_catalogs
                 .entry(id.to_string())
                 .or_insert_with(|| catalog.clone());
         }
     }
-    let sole_unique = (unique_catalogs.len() == 1)
-        .then(|| unique_catalogs.values().next().cloned())
+    let sole_id = (unique_catalogs.len() == 1)
+        .then(|| unique_catalogs.keys().next().map(String::as_str))
         .flatten();
+    let sole_registry = sole_id.and_then(|id| {
+        registries
+            .values()
+            .find(|reg| reg.catalog().get("catalogId").and_then(|v| v.as_str()) == Some(id))
+            .cloned()
+    });
     let default_catalog = msg
         .create_surface
         .as_ref()
         .and_then(|surface| surface.catalog_id.as_deref());
-    let base = default_catalog
-        .and_then(|id| catalogs.get(id))
-        .cloned()
-        .or_else(|| sole_unique.clone())
-        .or_else(|| catalogs.values().next().cloned())
+    let registry = default_catalog
+        .and_then(|id| registries.get(id))
+        .or(sole_registry.as_ref())
+        .or_else(|| registries.values().next())
         .ok_or_else(|| {
             A2uiError::CatalogNotFound("no catalogs supplied for validation".to_string())
         })?;
-
-    let registry = a2ui_validation::StableSchemaRegistry::new()
-        .with_catalog(base)
-        .map_err(A2uiError::Validation)?;
-    let resolve = |catalog_id: Option<&str>| -> Option<serde_json::Value> {
+    let resolve = |catalog_id: Option<&str>| -> Option<StableSchemaRegistry> {
         match catalog_id {
-            Some(id) => catalogs.get(id).cloned(),
+            Some(id) => registries.get(id).cloned(),
             None => default_catalog
-                .and_then(|id| catalogs.get(id).cloned())
-                .or_else(|| sole_unique.clone()),
+                .and_then(|id| registries.get(id).cloned())
+                .or_else(|| sole_registry.clone()),
         }
     };
 
     let value = serde_json::to_value(msg).map_err(A2uiError::Serialization)?;
     registry
-        .validate_agent_to_renderer(
+        .validate_agent_to_renderer_with_registries(
             &value,
             default_catalog,
             &|catalog_id| resolve(catalog_id),
@@ -288,6 +291,54 @@ pub fn validate_agent_message_v10_with_catalogs(
     Ok(())
 }
 
+/// Validate a v1.0 agent-to-renderer message against multiple catalogs.
+///
+/// Components and function calls resolve their explicit `@catalogId` /
+/// `catalogId` first, then the surface default, then the only catalog when the
+/// set has exactly one entry.
+pub fn validate_agent_message_v10_with_catalogs(
+    msg: &a2ui_types::v10::agent_to_renderer::AgentToRendererMessage,
+    catalogs: &std::collections::HashMap<String, serde_json::Value>,
+    surface_id: &str,
+) -> Result<(), A2uiError> {
+    msg.validate_shape().map_err(A2uiError::Other)?;
+    if catalogs.is_empty() {
+        return Err(A2uiError::CatalogNotFound(
+            "no catalogs supplied for validation".to_string(),
+        ));
+    }
+
+    let base_registry = StableSchemaRegistry::new();
+    let mut validated_by_id: std::collections::HashMap<
+        String,
+        (serde_json::Value, StableSchemaRegistry),
+    > = std::collections::HashMap::new();
+    let mut registries = std::collections::HashMap::with_capacity(catalogs.len());
+    for (key, catalog) in catalogs {
+        let id = catalog.get("catalogId").and_then(|value| value.as_str());
+        if let Some(id) = id {
+            if let Some((existing, registry)) = validated_by_id.get(id) {
+                if existing == catalog {
+                    registries.insert(key.clone(), registry.clone());
+                    continue;
+                }
+            }
+        }
+        let validated = base_registry
+            .clone()
+            .with_catalog(catalog.clone())
+            .map_err(A2uiError::Validation)?;
+        if let Some(id) = id {
+            validated_by_id
+                .entry(id.to_string())
+                .or_insert_with(|| (catalog.clone(), validated.clone()));
+        }
+        registries.insert(key.clone(), validated);
+    }
+
+    validate_agent_message_v10_with_catalog_registries(msg, &registries, surface_id)
+}
+
 /// Validate a v1.0 renderer-to-agent message against the vendored stable schema.
 pub fn validate_renderer_message_v10(
     msg: &a2ui_types::v10::renderer_to_agent::RendererToAgentMessage,
@@ -295,7 +346,7 @@ pub fn validate_renderer_message_v10(
 ) -> Result<(), A2uiError> {
     msg.validate_shape().map_err(A2uiError::Other)?;
     let value = serde_json::to_value(msg).map_err(A2uiError::Serialization)?;
-    a2ui_validation::StableSchemaRegistry::new()
+    StableSchemaRegistry::new()
         .validate_renderer_to_agent(&value, surface_id)
         .map_err(A2uiError::Validation)
 }
@@ -309,10 +360,10 @@ pub fn validate_renderer_message_v10_with_catalog(
 ) -> Result<(), A2uiError> {
     msg.validate_shape().map_err(A2uiError::Other)?;
     let value = serde_json::to_value(msg).map_err(A2uiError::Serialization)?;
-    a2ui_validation::StableSchemaRegistry::new()
+    StableSchemaRegistry::new()
         .with_catalog(catalog.clone())
         .map_err(A2uiError::Validation)?
-        .validate_renderer_to_agent_with_catalog(&value, catalog.clone(), surface_id)
+        .validate_renderer_to_agent(&value, surface_id)
         .map_err(A2uiError::Validation)
 }
 

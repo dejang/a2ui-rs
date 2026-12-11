@@ -25,6 +25,11 @@ mod tests {
         let mut skipped = 0usize;
         let mut failures = Vec::new();
 
+        let base_registry = a2ui_validation::StableSchemaRegistry::new();
+        let basic_catalog: Value =
+            serde_json::from_str(include_str!("data/basic_catalog_v1.json")).unwrap();
+        let basic_registry = base_registry.clone().with_catalog(basic_catalog).unwrap();
+
         for case in &cases {
             let name = case
                 .get("name")
@@ -43,7 +48,11 @@ mod tests {
             };
             eprintln!("case: {name}");
             ran_cases += 1;
-            let mut runner = V10ValidatorRunner::from_case(case);
+            let mut runner = V10ValidatorRunner::from_case_with_base(
+                case,
+                &base_registry,
+                Some(&basic_registry),
+            );
             for step in steps {
                 match runner.run_step(name, step) {
                     Ok(count) => ran_messages += count,

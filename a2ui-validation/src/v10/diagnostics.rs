@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::ValidationError;
 
+use super::documents::CompiledValidator;
 use super::{escape_json_pointer, StableSchemaRegistry};
 
 pub(super) struct BodyPropertyFilter<'a> {
@@ -38,14 +39,15 @@ impl<'a> SchemaDiagnosticFormatter<'a> {
 
     pub(super) fn run(
         &self,
-        schema: &Value,
+        compiled: &CompiledValidator,
         root_schema: &Value,
         instance: &Value,
         body_filter: Option<BodyPropertyFilter<'_>>,
     ) -> Vec<ValidationError> {
-        let validator = match self.registry.compile(schema) {
+        let validator = match compiled {
             Ok(validator) => validator,
-            Err(mut compile_errors) => {
+            Err(compile_errors) => {
+                let mut compile_errors = compile_errors.clone();
                 for error in &mut compile_errors {
                     error.surface_id = self.surface_id.to_string();
                 }

@@ -51,9 +51,9 @@ impl<'a> CatalogValidator<'a> {
                 ),
             }]);
         }
-        let schema = self.registry.document("catalog_definition.json")?.clone();
+        let compiled = self.registry.catalog_definition_validator();
         self.registry
-            .run(&schema, catalog, surface_id)
+            .run_cached(compiled, catalog, surface_id)
             .map_err(|mut errors| {
                 for error in &mut errors {
                     error.code = "CATALOG_ERROR".to_string();
@@ -113,6 +113,19 @@ fn build_ref_union(object: &serde_json::Map<String, Value>, section: &str) -> Va
         json!({"not": {}})
     } else {
         json!({"oneOf": refs})
+    }
+}
+
+pub(super) fn needs_normalization(catalog: &Value) -> bool {
+    let Some(object) = catalog.as_object() else {
+        return false;
+    };
+    match object.get("$defs") {
+        Some(Value::Object(defs)) => {
+            !defs.contains_key("anyComponent") || !defs.contains_key("anyFunction")
+        }
+        Some(_) => false,
+        None => true,
     }
 }
 
