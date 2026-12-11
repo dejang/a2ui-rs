@@ -311,6 +311,7 @@ mod tests {
         let mut ran = 0usize;
         let mut skipped = 0usize;
         let mut failures = Vec::new();
+        let mut step_messages = Vec::new();
         for file in ["data_deletion.yaml", "data_model_pointers.yaml"] {
             let text = match file {
                 "data_deletion.yaml" => include_str!("data/conformance/core/data_deletion.yaml"),
@@ -333,15 +334,15 @@ mod tests {
                 let mut state = CoreState::default();
                 ran += 1;
                 for step in steps {
-                    let messages = step
-                        .get("payload")
-                        .and_then(Yaml::as_sequence)
-                        .cloned()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|message| serde_json::to_value(message).unwrap())
-                        .collect::<Vec<_>>();
-                    if let Err(error) = state.process(&messages) {
+                    step_messages.clear();
+                    if let Some(payload) = step.get("payload").and_then(Yaml::as_sequence) {
+                        step_messages.extend(
+                            payload
+                                .iter()
+                                .map(|message| serde_json::to_value(message).unwrap()),
+                        );
+                    }
+                    if let Err(error) = state.process(&step_messages) {
                         failures.push(format!("{name}\nprocess error: {error}"));
                         break;
                     }
@@ -390,6 +391,7 @@ mod tests {
         let mut ran = 0usize;
         let mut skipped = 0usize;
         let mut failures = Vec::new();
+        let mut case_messages = Vec::new();
         for case in &cases {
             let name = case
                 .get("name")
@@ -406,13 +408,15 @@ mod tests {
                 skipped += 1;
                 continue;
             };
-            let messages: Vec<Value> = messages
-                .iter()
-                .map(|message| serde_json::to_value(message).unwrap())
-                .collect();
+            case_messages.clear();
+            case_messages.extend(
+                messages
+                    .iter()
+                    .map(|message| serde_json::to_value(message).unwrap()),
+            );
             let mut state = CoreState::default();
             ran += 1;
-            if let Err(error) = state.process(&messages) {
+            if let Err(error) = state.process(&case_messages) {
                 failures.push(format!("{name}\nprocess error: {error}"));
                 continue;
             }

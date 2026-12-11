@@ -356,6 +356,7 @@ impl ExpressStream {
                 }));
 
         let mut new_messages = Vec::new();
+        let mut fresh = Vec::new();
         let mut saw_create = false;
         let mut tail_index = 0usize;
         for message in &compiled.messages {
@@ -373,21 +374,23 @@ impl ExpressStream {
                 }
             } else if let Some(update) = &message.update_components {
                 if initial_update_allowed {
-                    let fresh: Vec<Value> = if self.surface_created {
-                        update
-                            .components
-                            .iter()
-                            .filter(|component| {
-                                component
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .map_or(true, |id| !self.emitted_components.contains(id))
-                            })
-                            .cloned()
-                            .collect()
+                    fresh.clear();
+                    if self.surface_created {
+                        fresh.extend(
+                            update
+                                .components
+                                .iter()
+                                .filter(|component| {
+                                    component
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .map_or(true, |id| !self.emitted_components.contains(id))
+                                })
+                                .cloned(),
+                        );
                     } else {
-                        update.components.clone()
-                    };
+                        fresh.extend_from_slice(&update.components);
+                    }
                     if !fresh.is_empty() {
                         for component in &fresh {
                             if let Some(id) = component.get("id").and_then(Value::as_str) {
@@ -396,7 +399,7 @@ impl ExpressStream {
                         }
                         let mut clone = message.clone();
                         if let Some(update) = clone.update_components.as_mut() {
-                            update.components = fresh;
+                            update.components = std::mem::take(&mut fresh);
                         }
                         new_messages.push(clone);
                     }
@@ -536,8 +539,7 @@ impl ExpressStream {
 
 /// Find `</a2ui>` outside strings and comments.
 fn find_close_tag(text: &str) -> Option<usize> {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut index = 0usize;
+    let mut chars = text.char_indices();
     let mut in_string = false;
     let mut raw_string = false;
     let mut triple = false;
@@ -546,8 +548,7 @@ fn find_close_tag(text: &str) -> Option<usize> {
     let mut block_comment = false;
     let mut previous = '\0';
 
-    while index < chars.len() {
-        let (offset, character) = chars[index];
+    while let Some((offset, character)) = chars.next() {
         if line_comment {
             if text[offset..].starts_with(CLOSE) {
                 return Some(offset);
@@ -555,7 +556,7 @@ fn find_close_tag(text: &str) -> Option<usize> {
             if character == '\n' {
                 line_comment = false;
             }
-            index += 1;
+            previous = character;
             continue;
         }
         if block_comment {
@@ -563,29 +564,26 @@ fn find_close_tag(text: &str) -> Option<usize> {
                 block_comment = false;
             }
             previous = character;
-            index += 1;
             continue;
         }
         if in_string {
             if triple {
-                if character == '"'
-                    && chars.get(index + 1).map(|(_, c)| *c) == Some('"')
-                    && chars.get(index + 2).map(|(_, c)| *c) == Some('"')
-                {
+                if text[offset..].starts_with("\"\"\"") {
                     in_string = false;
                     triple = false;
-                    index += 3;
+                    chars.next();
+                    chars.next();
+                    previous = '"';
                     continue;
                 }
             } else if !raw_string && character == '\\' {
-                index += 2;
+                chars.next();
                 previous = '\0';
                 continue;
             } else if character == quote {
                 in_string = false;
             }
             previous = character;
-            index += 1;
             continue;
         }
 
@@ -596,10 +594,9 @@ fn find_close_tag(text: &str) -> Option<usize> {
             '"' => {
                 in_string = true;
                 quote = '"';
-                triple = chars.get(index + 1).map(|(_, c)| *c) == Some('"')
-                    && chars.get(index + 2).map(|(_, c)| *c) == Some('"');
-                raw_string = index > 0 && chars[index - 1].1 == 'r';
-                index += 1;
+                triple = text[offset..].starts_with("\"\"\"");
+                raw_string = previous == 'r';
+                previous = '"';
                 continue;
             }
             '\'' => {
@@ -607,21 +604,21 @@ fn find_close_tag(text: &str) -> Option<usize> {
                 quote = '\'';
                 raw_string = false;
                 triple = false;
-                index += 1;
+                previous = '\'';
                 continue;
             }
             '#' => line_comment = true,
             '-' if previous == '-' => line_comment = true,
             '/' => {
-                if chars.get(index + 1).map(|(_, c)| *c) == Some('/') {
+                if text[offset..].starts_with("//") {
                     line_comment = true;
-                    index += 2;
+                    chars.next();
                     previous = '\0';
                     continue;
                 }
-                if chars.get(index + 1).map(|(_, c)| *c) == Some('*') {
+                if text[offset..].starts_with("/*") {
                     block_comment = true;
-                    index += 2;
+                    chars.next();
                     previous = '\0';
                     continue;
                 }
@@ -629,7 +626,6 @@ fn find_close_tag(text: &str) -> Option<usize> {
             _ => {}
         }
         previous = character;
-        index += 1;
     }
     None
 }

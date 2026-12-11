@@ -276,15 +276,11 @@ impl<'a> Lexer<'a> {
             }
 
             if self.is_ident_start() {
-                let start = self.index;
                 self.index += 1;
                 while self.index < self.chars.len() && self.is_ident_continue_at(self.index) {
                     self.index += 1;
                 }
-                let mut ident: String = self.chars[start..self.index]
-                    .iter()
-                    .map(|(_, c)| *c)
-                    .collect();
+                let mut ident = self.source[offset..self.char_offset(self.index)].to_string();
                 while ident.ends_with('_') {
                     let mut next = self.index;
                     while next < self.chars.len() && self.chars[next].1.is_whitespace() {

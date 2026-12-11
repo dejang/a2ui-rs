@@ -150,7 +150,8 @@ pub fn pointer_get<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
         return Some(root);
     }
     let mut current = root;
-    for segment in pointer_segments(path) {
+    for raw in path.split('/').skip(1) {
+        let segment = raw.replace("~1", "/").replace("~0", "~");
         match current {
             Value::Object(map) => current = map.get(&segment)?,
             Value::Array(items) => {

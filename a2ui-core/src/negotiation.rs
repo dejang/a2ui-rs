@@ -115,8 +115,10 @@ pub fn negotiate_catalog_v10(
         .iter()
         .map(|catalog| catalog.catalog_id.as_str().to_string())
         .collect();
+    let server_id_set: std::collections::HashSet<&str> =
+        server_ids.iter().map(String::as_str).collect();
     for client_id in client_supported_ids {
-        if server_ids.iter().any(|id| id == client_id) {
+        if server_id_set.contains(client_id.as_str()) {
             return Ok(NegotiationResult {
                 catalog_id: CatalogId::new(client_id.clone()),
                 is_inline: false,
