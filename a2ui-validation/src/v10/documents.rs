@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use jsonschema::{Resource, Retrieve, Uri};
@@ -17,6 +17,7 @@ pub(super) struct RegistryDocuments {
     envelope_documents: HashMap<String, Value>,
     permissive_catalog: Value,
     checks_root_schema: Value,
+    common_type_names: HashSet<String>,
 }
 
 impl RegistryDocuments {
@@ -77,6 +78,12 @@ impl RegistryDocuments {
                 "additionalProperties": false
             });
         }
+        let common_type_names: HashSet<String> = documents
+            .get(&common_types_key)
+            .and_then(|doc| doc.get("$defs"))
+            .and_then(Value::as_object)
+            .map(|defs| defs.keys().cloned().collect())
+            .unwrap_or_default();
         let permissive = permissive_catalog(
             &base_uri,
             &catalog_placeholder,
@@ -96,6 +103,7 @@ impl RegistryDocuments {
             envelope_documents,
             permissive_catalog: permissive,
             checks_root_schema,
+            common_type_names,
         }
     }
 
@@ -103,12 +111,22 @@ impl RegistryDocuments {
         &self.base_uri
     }
 
+    pub(super) fn common_type_names(&self) -> &HashSet<String> {
+        &self.common_type_names
+    }
+
     pub(super) fn default_catalog(&self) -> Value {
         permissive_catalog(
             &self.base_uri,
             &self.catalog_placeholder,
             json!({}),
-            json!({}),
+            json!({
+                "type": "object",
+                "properties": {
+                    "@call": { "not": { "const": "@index" } },
+                    "args": { "type": "object" }
+                }
+            }),
         )
     }
 
@@ -134,6 +152,7 @@ impl RegistryDocuments {
                     surface_id: String::new(),
                     path: String::new(),
                     message: format!("vendored schema not registered: {name}"),
+                    function_call_id: None,
                 }]
             })
     }
@@ -174,6 +193,7 @@ impl RegistryDocuments {
                     surface_id: String::new(),
                     path: "/".to_string(),
                     message: error.to_string(),
+                    function_call_id: None,
                 }]
             })
     }

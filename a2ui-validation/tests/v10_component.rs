@@ -306,14 +306,25 @@ mod tests {
             ),
         ] {
             let direct = configured.validate_component(&bad_btn, "s1").unwrap_err();
+            let direct_extra_path = if has_label { "/unknownAttribute" } else { "" };
+            let msg_extra_path = if has_label {
+                "/components/0/unknownAttribute"
+            } else {
+                "/components/0"
+            };
             assert!(
-                has_err(&direct, "", true, &["Button", "unknownAttribute"]),
+                has_err(
+                    &direct,
+                    direct_extra_path,
+                    true,
+                    &["Button", "unknownAttribute"]
+                ),
                 "{direct:?}"
             );
             assert!(
                 direct
                     .iter()
-                    .filter(|e| e.path.is_empty())
+                    .filter(|e| e.path == direct_extra_path)
                     .all(|e| !e.message.contains("'component'") && !e.message.contains("'label'")),
                 "must not blame valid declared properties: {direct:?}"
             );
@@ -339,7 +350,7 @@ mod tests {
             assert!(
                 has_err(
                     &msg_errs,
-                    "/components/0",
+                    msg_extra_path,
                     true,
                     &["Button", "unknownAttribute"]
                 ),
@@ -457,7 +468,12 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            has_err(&escaped_undeclared, "", true, &["Text", "@@escaped"]),
+            has_err(
+                &escaped_undeclared,
+                "/@@escaped",
+                true,
+                &["Text", "@@escaped"]
+            ),
             "{escaped_undeclared:?}"
         );
 

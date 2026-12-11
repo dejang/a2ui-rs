@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
@@ -7,6 +7,16 @@ use crate::ValidationError;
 
 use super::catalog::{encode_ref_segment, needs_normalization, normalize_catalog};
 use super::documents::{CompiledValidator, RegistryDocuments};
+
+#[derive(Clone, Copy)]
+pub(super) enum AgentActionSchema {
+    CreateSurface,
+    UpdateComponents,
+    UpdateDataModel,
+    DeleteSurface,
+    CallRendererFunction,
+    AgentFunctionResponse,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum SharedDocumentSchema {
@@ -30,6 +40,12 @@ pub(super) enum CatalogEntryKind {
 
 struct SharedValidatorCache {
     agent_to_renderer_envelope: OnceLock<CompiledValidator>,
+    action_create_surface: OnceLock<CompiledValidator>,
+    action_update_components: OnceLock<CompiledValidator>,
+    action_update_data_model: OnceLock<CompiledValidator>,
+    action_delete_surface: OnceLock<CompiledValidator>,
+    action_call_renderer_function: OnceLock<CompiledValidator>,
+    action_agent_function_response: OnceLock<CompiledValidator>,
     catalog_definition: OnceLock<CompiledValidator>,
     renderer_data_model: OnceLock<CompiledValidator>,
     renderer_capabilities: OnceLock<CompiledValidator>,
@@ -44,6 +60,12 @@ impl SharedValidatorCache {
     fn new() -> Self {
         Self {
             agent_to_renderer_envelope: OnceLock::new(),
+            action_create_surface: OnceLock::new(),
+            action_update_components: OnceLock::new(),
+            action_update_data_model: OnceLock::new(),
+            action_delete_surface: OnceLock::new(),
+            action_call_renderer_function: OnceLock::new(),
+            action_agent_function_response: OnceLock::new(),
             catalog_definition: OnceLock::new(),
             renderer_data_model: OnceLock::new(),
             renderer_capabilities: OnceLock::new(),
@@ -59,6 +81,7 @@ impl SharedValidatorCache {
 struct CatalogValidatorCache {
     components: HashMap<String, OnceLock<CompiledValidator>>,
     functions: HashMap<String, OnceLock<CompiledValidator>>,
+    common_defs: HashMap<String, OnceLock<CompiledValidator>>,
     any_component: OnceLock<CompiledValidator>,
     any_function: OnceLock<CompiledValidator>,
     renderer_to_agent: OnceLock<CompiledValidator>,
@@ -68,7 +91,7 @@ struct CatalogValidatorCache {
 }
 
 impl CatalogValidatorCache {
-    fn new(catalog: &Value) -> Self {
+    fn new(catalog: &Value, common_type_names: &HashSet<String>) -> Self {
         let components = catalog
             .get("components")
             .and_then(Value::as_object)
@@ -87,9 +110,14 @@ impl CatalogValidatorCache {
                     .collect()
             })
             .unwrap_or_default();
+        let common_defs = common_type_names
+            .iter()
+            .map(|name| (name.clone(), OnceLock::new()))
+            .collect();
         Self {
             components,
             functions,
+            common_defs,
             any_component: OnceLock::new(),
             any_function: OnceLock::new(),
             renderer_to_agent: OnceLock::new(),
@@ -115,6 +143,10 @@ impl RegistryBase {
 
     pub(super) fn base_uri(&self) -> &str {
         self.docs.base_uri()
+    }
+
+    pub(super) fn common_type_names(&self) -> &HashSet<String> {
+        self.docs.common_type_names()
     }
 
     pub(super) fn default_catalog(&self) -> Value {
@@ -143,6 +175,53 @@ impl RegistryBase {
                 }
                 self.docs.compile(&envelope, None, true)
             })
+    }
+
+    pub(super) fn agent_action_validator(&self, action: AgentActionSchema) -> &CompiledValidator {
+        let (slot, def_name) = match action {
+            AgentActionSchema::CreateSurface => (
+                &self.shared_cache.action_create_surface,
+                "CreateSurfaceMessage",
+            ),
+            AgentActionSchema::UpdateComponents => (
+                &self.shared_cache.action_update_components,
+                "UpdateComponentsMessage",
+            ),
+            AgentActionSchema::UpdateDataModel => (
+                &self.shared_cache.action_update_data_model,
+                "UpdateDataModelMessage",
+            ),
+            AgentActionSchema::DeleteSurface => (
+                &self.shared_cache.action_delete_surface,
+                "DeleteSurfaceMessage",
+            ),
+            AgentActionSchema::CallRendererFunction => (
+                &self.shared_cache.action_call_renderer_function,
+                "CallRendererFunctionMessage",
+            ),
+            AgentActionSchema::AgentFunctionResponse => (
+                &self.shared_cache.action_agent_function_response,
+                "AgentFunctionResponseMessage",
+            ),
+        };
+        slot.get_or_init(|| {
+            let mut envelope = self.docs.document("agent_to_renderer.json", true)?.clone();
+            if let Some(component_def) = envelope.pointer_mut("/$defs/Component") {
+                *component_def = json!({});
+            }
+            if let Some(root) = envelope.as_object_mut() {
+                root.remove("oneOf");
+                root.insert(
+                    "$id".to_string(),
+                    Value::String(format!("{}__action_{def_name}.json", self.docs.base_uri())),
+                );
+                root.insert(
+                    "$ref".to_string(),
+                    Value::String(format!("#/$defs/{def_name}")),
+                );
+            }
+            self.docs.compile(&envelope, None, true)
+        })
     }
 
     pub(super) fn shared_document_validator(
@@ -253,25 +332,54 @@ pub(super) struct CatalogState {
 }
 
 impl CatalogState {
-    pub(super) fn from_catalog(catalog: Value) -> Self {
-        if !needs_normalization(&catalog) {
-            return Self::from_parts(catalog, None);
+    pub(super) fn from_catalog(catalog: Value, common_type_names: &HashSet<String>) -> Self {
+        if !needs_normalization(&catalog, common_type_names) {
+            return Self::from_parts(catalog, None, common_type_names);
         }
         let mut normalized = catalog.clone();
-        normalize_catalog(&mut normalized);
+        normalize_catalog(&mut normalized, common_type_names);
         let raw_catalog = (normalized != catalog).then_some(catalog);
-        Self::from_parts(normalized, raw_catalog)
+        Self::from_parts(normalized, raw_catalog, common_type_names)
     }
 
-    pub(super) fn from_parts(catalog: Value, raw_catalog: Option<Value>) -> Self {
-        let normal_cache = CatalogValidatorCache::new(&catalog);
-        let envelope_cache = CatalogValidatorCache::new(&catalog);
+    pub(super) fn from_parts(
+        catalog: Value,
+        raw_catalog: Option<Value>,
+        common_type_names: &HashSet<String>,
+    ) -> Self {
+        let normal_cache = CatalogValidatorCache::new(&catalog, common_type_names);
+        let envelope_cache = CatalogValidatorCache::new(&catalog, common_type_names);
         Self {
             raw_catalog,
             catalog: Arc::new(catalog),
             normal_cache,
             envelope_cache,
         }
+    }
+
+    pub(super) fn common_type_validator(
+        &self,
+        base: &RegistryBase,
+        definition: &str,
+        envelope_function_call: bool,
+    ) -> Option<&CompiledValidator> {
+        let slot = self
+            .active_cache(envelope_function_call)
+            .common_defs
+            .get(definition)?;
+        Some(slot.get_or_init(|| {
+            let encoded = encode_ref_segment(definition);
+            let schema = json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": format!("{}__common_def_{encoded}.json", base.docs.base_uri()),
+                "$ref": format!("common_types.json#/$defs/{encoded}")
+            });
+            base.docs.compile(
+                &schema,
+                Some(Arc::clone(&self.catalog)),
+                envelope_function_call,
+            )
+        }))
     }
 
     pub(super) fn catalog(&self) -> &Value {

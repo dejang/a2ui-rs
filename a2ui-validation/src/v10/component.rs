@@ -100,10 +100,19 @@ impl<'a> ComponentValidator<'a> {
         if errors.is_empty() && any_component_check == AnyComponentCheck::NeedsSchemaCheck {
             let mut candidate = body_value;
             if let Some(any_comp) = catalog.pointer("/$defs/anyComponent") {
-                if ComponentSchemaInfo::inspect(any_comp, catalog).declares_id {
-                    if let (Some(obj), Some(id_val)) = (candidate.as_object_mut(), map.get("id")) {
-                        obj.entry("id".to_string())
-                            .or_insert_with(|| id_val.clone());
+                let any_info = ComponentSchemaInfo::inspect(any_comp, catalog);
+                if let Some(obj) = candidate.as_object_mut() {
+                    if any_info.declares_id {
+                        if let Some(id_val) = map.get("id") {
+                            obj.entry("id".to_string())
+                                .or_insert_with(|| id_val.clone());
+                        }
+                    }
+                    if any_info.declares_component {
+                        if let Some(comp_val) = map.get("component") {
+                            obj.entry("component".to_string())
+                                .or_insert_with(|| comp_val.clone());
+                        }
                     }
                 }
             }
@@ -233,7 +242,9 @@ impl<'a> ComponentValidator<'a> {
     ) -> (Map<String, Value>, Vec<ExtractedMixin<'b>>) {
         let mut body = Map::new();
         for (key, value) in map {
-            if key == "id" && !schema_info.declares_id {
+            if (key == "id" && !schema_info.declares_id)
+                || (key == "component" && !schema_info.declares_component)
+            {
                 continue;
             }
             if matches!(
@@ -418,6 +429,7 @@ impl<'a> ComponentValidator<'a> {
             surface_id: self.surface_id.to_string(),
             path: path.into(),
             message: message.into(),
+            function_call_id: None,
         }
     }
 }
