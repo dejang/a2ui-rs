@@ -433,4 +433,36 @@ mod tests {
             "s8",
         );
     }
+
+    #[test]
+    fn validate_common_type_unknown_definition_and_function_call_id_serde() {
+        let reg = StableSchemaRegistry::new();
+        let errs = reg
+            .validate_common_type("NoSuchDefinition", &json!({}), "surf_1")
+            .unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].code, "SCHEMA_NOT_FOUND");
+        assert_eq!(errs[0].surface_id, "surf_1");
+        assert_eq!(errs[0].path, "");
+        assert_eq!(errs[0].function_call_id, None);
+
+        let without_fc = serde_json::to_value(&errs[0]).unwrap();
+        assert!(without_fc.get("functionCallId").is_none());
+
+        let with_fc = ValidationError {
+            code: "INVALID_FUNCTION_CALL".to_string(),
+            surface_id: String::new(),
+            path: "/callFunction/args".to_string(),
+            message: "invalid args".to_string(),
+            function_call_id: Some("fc-99".to_string()),
+        };
+        let serialized = serde_json::to_value(&with_fc).unwrap();
+        assert_eq!(serialized["functionCallId"], "fc-99");
+        let roundtrip: ValidationError = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip, with_fc);
+        assert_eq!(
+            with_fc.to_string(),
+            "[INVALID_FUNCTION_CALL] /callFunction/args: invalid args"
+        );
+    }
 }

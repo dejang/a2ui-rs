@@ -18,6 +18,9 @@ pub struct ValidationError {
 
     /// A short description of why validation failed.
     pub message: String,
+
+    #[serde(rename = "functionCallId", skip_serializing_if = "Option::is_none")]
+    pub function_call_id: Option<String>,
 }
 
 impl fmt::Display for ValidationError {
@@ -54,6 +57,7 @@ impl SchemaValidator {
             surface_id: String::new(),
             path: "/".to_string(),
             message: format!("Failed to compile JSON schema: {e}"),
+            function_call_id: None,
         })?;
         Ok(Self {
             compiled: Ok(Arc::new(validator)),
@@ -76,6 +80,7 @@ impl SchemaValidator {
                     surface_id: surface_id.to_string(),
                     path: "/".to_string(),
                     message: message.clone(),
+                    function_call_id: None,
                 }]);
             }
         };
@@ -107,6 +112,7 @@ pub fn validate(
                 surface_id: surface_id.to_string(),
                 path: "/".to_string(),
                 message: format!("Failed to compile JSON schema: {e}"),
+                function_call_id: None,
             }]);
         }
     };
@@ -127,6 +133,7 @@ fn validate_compiled(
                 surface_id: surface_id.to_string(),
                 path,
                 message: e.to_string(),
+                function_call_id: None,
             }
         })
         .collect();
@@ -228,6 +235,7 @@ mod tests {
             surface_id: "s1".to_string(),
             path: "/components/6/trigger".to_string(),
             message: "\"submit\" is not valid".to_string(),
+            function_call_id: None,
         };
         assert_eq!(
             err.to_string(),
@@ -242,6 +250,7 @@ mod tests {
             surface_id: "s1".to_string(),
             path: String::new(),
             message: "\"name\" is a required property".to_string(),
+            function_call_id: None,
         };
         assert_eq!(
             err.to_string(),

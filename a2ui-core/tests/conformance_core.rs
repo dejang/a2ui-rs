@@ -54,7 +54,7 @@ mod tests {
                 Some(&basic_registry),
             );
             for step in steps {
-                match runner.run_step(name, step) {
+                match runner.run_step(name, step, None) {
                     Ok(count) => ran_messages += count,
                     Err(failure) => failures.push(failure),
                 }
@@ -406,5 +406,186 @@ mod tests {
                 failures.join("\n\n")
             );
         }
+    }
+
+    fn run_v10_suite(
+        suite_name: &str,
+        text: &str,
+        expected_cases: usize,
+        filter: impl Fn(&Yaml) -> bool,
+    ) {
+        let cases: Vec<Yaml> = serde_yaml::from_str(text).unwrap();
+        let base_registry = a2ui_validation::StableSchemaRegistry::new();
+        let basic_catalog: Value =
+            serde_json::from_str(include_str!("data/basic_catalog_v1.json")).unwrap();
+        let basic_registry = base_registry.clone().with_catalog(basic_catalog).unwrap();
+
+        let mut ran_cases = 0usize;
+        let mut failures = Vec::new();
+        for case in &cases {
+            if !filter(case) {
+                continue;
+            }
+            let name = case
+                .get("name")
+                .and_then(Yaml::as_str)
+                .unwrap_or("<unnamed>");
+            ran_cases += 1;
+            let mut runner = V10ValidatorRunner::from_case_with_base(
+                case,
+                &base_registry,
+                Some(&basic_registry),
+            );
+            if let Some(steps) = case.get("steps").and_then(Yaml::as_sequence) {
+                let fallback = (steps.len() == 1)
+                    .then(|| case.get("expectError"))
+                    .flatten();
+                for step in steps {
+                    if let Err(failure) = runner.run_step(name, step, fallback) {
+                        failures.push(failure);
+                    }
+                }
+            } else if let Some(payload) = case.get("payload").and_then(Yaml::as_sequence) {
+                if let Err(failure) = runner.run_payload(name, payload, case.get("expectError")) {
+                    failures.push(failure);
+                }
+            } else {
+                failures.push(format!("{name}\ncase has neither steps nor payload"));
+            }
+        }
+        assert_eq!(
+            ran_cases, expected_cases,
+            "{suite_name}: expected {expected_cases} cases to run, ran {ran_cases}"
+        );
+        if !failures.is_empty() {
+            panic!(
+                "{suite_name}: {} failures:\n\n{}",
+                failures.len(),
+                failures.join("\n\n")
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_core_common_types_v1_0_cases() {
+        let cases: Vec<Yaml> =
+            serde_yaml::from_str(include_str!("data/conformance/core/common_types.yaml")).unwrap();
+        let registry = a2ui_validation::StableSchemaRegistry::new();
+        let mut ran_cases = 0usize;
+        let mut ran_steps = 0usize;
+        let mut failures = Vec::new();
+        for case in &cases {
+            if case.get("action").and_then(Yaml::as_str) != Some("validate_common_type")
+                || case.get("protocolVersion").and_then(Yaml::as_str) != Some("1.0")
+            {
+                continue;
+            }
+            let name = case
+                .get("name")
+                .and_then(Yaml::as_str)
+                .unwrap_or("<unnamed>");
+            let definition = case.get("definition").and_then(Yaml::as_str).unwrap();
+            let steps = case.get("steps").and_then(Yaml::as_sequence).unwrap();
+            ran_cases += 1;
+            for (idx, step) in steps.iter().enumerate() {
+                ran_steps += 1;
+                let value: Value = serde_json::to_value(step.get("value").unwrap()).unwrap();
+                let expect_err = step.get("expectError").is_some();
+                let res = registry.validate_common_type(definition, &value, "s1");
+                match (expect_err, res) {
+                    (false, Err(errs)) => failures.push(format!(
+                        "{name} step {idx} ({definition}): expected Ok for {value}, got {errs:?}"
+                    )),
+                    (true, Ok(())) => failures.push(format!(
+                        "{name} step {idx} ({definition}): expected Err for {value}, got Ok"
+                    )),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(ran_cases, 12, "expected 12 v1.0 common_types cases");
+        assert_eq!(ran_steps, 53, "expected 53 v1.0 common_types steps");
+        if !failures.is_empty() {
+            panic!(
+                "common_types: {} failures:\n\n{}",
+                failures.len(),
+                failures.join("\n\n")
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_core_composition_constraints_v1_0_cases() {
+        run_v10_suite(
+            "composition_constraints",
+            include_str!("data/conformance/core/composition_constraints.yaml"),
+            7,
+            |case| {
+                case.get("steps")
+                    .and_then(Yaml::as_sequence)
+                    .is_some_and(|steps| steps.len() == 1)
+            },
+        );
+    }
+
+    #[test]
+    fn upstream_core_index_function_v1_0_cases() {
+        run_v10_suite(
+            "index_function",
+            include_str!("data/conformance/core/index_function.yaml"),
+            3,
+            |case| {
+                case.get("action").and_then(Yaml::as_str) == Some("validate")
+                    && case
+                        .get("steps")
+                        .and_then(Yaml::as_sequence)
+                        .is_some_and(|steps| steps.iter().all(|s| s.get("expectError").is_none()))
+            },
+        );
+    }
+
+    #[test]
+    fn upstream_core_multi_catalog_v1_0_cases() {
+        run_v10_suite(
+            "multi_catalog",
+            include_str!("data/conformance/core/multi_catalog.yaml"),
+            2,
+            |case| case.get("action").and_then(Yaml::as_str) == Some("validate"),
+        );
+    }
+
+    #[test]
+    fn upstream_core_reserved_keys_v1_0_cases() {
+        run_v10_suite(
+            "reserved_keys",
+            include_str!("data/conformance/core/reserved_keys.yaml"),
+            8,
+            |case| case.get("action").and_then(Yaml::as_str) == Some("validate"),
+        );
+    }
+
+    #[test]
+    fn upstream_core_error_responses_v1_0_cases() {
+        let stateful_cases = [
+            "test_error_response_create_surface_duplicate_surface_id",
+            "test_error_response_update_components_unknown_surface",
+            "test_error_response_update_components_circular_reference",
+            "test_error_response_update_components_dangling_child_strict",
+            "test_error_response_update_components_orphaned_component_strict",
+            "test_error_response_update_data_model_unknown_surface",
+        ];
+        run_v10_suite(
+            "error_responses",
+            include_str!("data/conformance/core/error_responses.yaml"),
+            17,
+            |case| {
+                case.get("action").and_then(Yaml::as_str) == Some("validate")
+                    && case.get("protocolVersion").and_then(Yaml::as_str) == Some("1.0")
+                    && case
+                        .get("name")
+                        .and_then(Yaml::as_str)
+                        .is_some_and(|name| !stateful_cases.contains(&name))
+            },
+        );
     }
 }

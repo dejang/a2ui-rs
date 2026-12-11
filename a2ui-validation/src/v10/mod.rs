@@ -4,6 +4,7 @@ mod component;
 mod composition;
 mod diagnostics;
 mod documents;
+mod functions;
 mod messages;
 
 use std::sync::Arc;
@@ -13,7 +14,8 @@ use serde_json::Value;
 use crate::ValidationError;
 
 use self::cache::{
-    CatalogEntryKind, CatalogState, CommonDefSchema, RegistryBase, SharedDocumentSchema,
+    AgentActionSchema, CatalogEntryKind, CatalogState, CommonDefSchema, RegistryBase,
+    SharedDocumentSchema,
 };
 use self::catalog::CatalogValidator;
 use self::composition::CompositionValidator;
@@ -30,7 +32,11 @@ pub struct StableSchemaRegistry {
 impl StableSchemaRegistry {
     pub fn new() -> Self {
         let base = Arc::new(RegistryBase::new());
-        let catalog_state = Arc::new(CatalogState::from_parts(base.default_catalog(), None));
+        let catalog_state = Arc::new(CatalogState::from_parts(
+            base.default_catalog(),
+            None,
+            base.common_type_names(),
+        ));
         Self {
             base,
             catalog_state,
@@ -39,7 +45,7 @@ impl StableSchemaRegistry {
     }
 
     pub fn with_catalog(self, catalog: Value) -> Result<Self, Vec<ValidationError>> {
-        let state = CatalogState::from_catalog(catalog);
+        let state = CatalogState::from_catalog(catalog, self.base.common_type_names());
         self.validate_catalog(state.catalog(), "")?;
         Ok(Self {
             base: self.base,
@@ -66,7 +72,10 @@ impl StableSchemaRegistry {
         }
         Self {
             base: Arc::clone(&self.base),
-            catalog_state: Arc::new(CatalogState::from_catalog(catalog)),
+            catalog_state: Arc::new(CatalogState::from_catalog(
+                catalog,
+                self.base.common_type_names(),
+            )),
             envelope_function_call: self.envelope_function_call,
         }
     }
@@ -89,6 +98,13 @@ impl StableSchemaRegistry {
 
     pub(super) fn agent_to_renderer_envelope_validator(&self) -> &CompiledValidator {
         self.base.agent_to_renderer_envelope_validator()
+    }
+
+    pub(in crate::v10) fn agent_action_validator(
+        &self,
+        action: AgentActionSchema,
+    ) -> &CompiledValidator {
+        self.base.agent_action_validator(action)
     }
 
     pub(super) fn catalog_definition_validator(&self) -> &CompiledValidator {
@@ -172,6 +188,7 @@ impl StableSchemaRegistry {
                 surface_id: surface_id.to_string(),
                 path: error.instance_path.to_string(),
                 message: error.to_string(),
+                function_call_id: None,
             })
             .collect();
         if errors.is_empty() {
@@ -179,6 +196,28 @@ impl StableSchemaRegistry {
         } else {
             Err(errors)
         }
+    }
+
+    pub fn validate_common_type(
+        &self,
+        definition: &str,
+        value: &Value,
+        surface_id: &str,
+    ) -> Result<(), Vec<ValidationError>> {
+        let Some(compiled) = self.catalog_state.common_type_validator(
+            &self.base,
+            definition,
+            self.envelope_function_call,
+        ) else {
+            return Err(vec![ValidationError {
+                code: "SCHEMA_NOT_FOUND".to_string(),
+                surface_id: surface_id.to_string(),
+                path: String::new(),
+                message: format!("Unknown common type definition '{definition}'"),
+                function_call_id: None,
+            }]);
+        };
+        self.run_cached(compiled, value, surface_id)
     }
 
     pub fn validate_catalog(
