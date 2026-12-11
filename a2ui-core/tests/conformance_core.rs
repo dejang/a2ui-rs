@@ -3,11 +3,6 @@
 //! data-model evaluation, node resolution, function evaluation) are counted as
 //! skipped and covered by the library's pure helpers/tests instead.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-
-use a2ui_core::validation::validate_agent_message_v10_with_catalogs;
-use a2ui_types::v10::agent_to_renderer::AgentToRendererMessage;
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 
@@ -19,68 +14,14 @@ mod tests {
     use crate::support::core_state::{
         pointer_delete, pointer_get, pointer_set, resolve_path, CoreState,
     };
-
-    struct ValidatorCase<'a>(&'a Yaml);
-
-    impl<'a> ValidatorCase<'a> {
-        fn catalogs(&self) -> HashMap<String, Value> {
-            let mut catalogs = HashMap::new();
-            if let Some(paths) = self.0.get("catalogPaths").and_then(Yaml::as_sequence) {
-                for path in paths.iter().filter_map(Yaml::as_str) {
-                    if path.contains("v0_9") || path.contains("v09") {
-                        continue;
-                    }
-                    let value: Value = if path.contains("basic/v1/catalog.json") {
-                        serde_json::from_str(include_str!("data/basic_catalog_v1.json")).unwrap()
-                    } else if let Some(file) = path.rsplit('/').next() {
-                        let full = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                            .join("tests/data")
-                            .join(file);
-                        if !full.exists() {
-                            continue;
-                        }
-                        serde_json::from_str(&std::fs::read_to_string(full).unwrap()).unwrap()
-                    } else {
-                        continue;
-                    };
-                    let id = value
-                        .get("catalogId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("basic")
-                        .to_string();
-                    catalogs.insert(id, value.clone());
-                    if path.contains("basic/v1/catalog.json") {
-                        catalogs.insert(
-                            "https://a2ui.org/catalogs/basic/v1/catalog.json".to_string(),
-                            value.clone(),
-                        );
-                        catalogs.insert(
-                            "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
-                                .to_string(),
-                            value,
-                        );
-                    }
-                }
-            }
-            if let Some(catalog) = self.0.get("catalog") {
-                let mut value = serde_json::to_value(catalog).unwrap();
-                if value.get("catalogId").is_none() {
-                    value["catalogId"] = Value::String("case".to_string());
-                }
-                if value.get("protocolVersion").is_none() {
-                    value["protocolVersion"] = Value::String("1.0".to_string());
-                }
-                catalogs.insert(value["catalogId"].as_str().unwrap().to_string(), value);
-            }
-            catalogs
-        }
-    }
+    use crate::support::validator_v10::V10ValidatorRunner;
 
     #[test]
     fn upstream_core_validator_v1_0_cases() {
         let text = include_str!("data/conformance/core/validator_v1_0.yaml");
         let cases: Vec<Yaml> = serde_yaml::from_str(text).unwrap();
-        let mut ran = 0usize;
+        let mut ran_cases = 0usize;
+        let mut ran_messages = 0usize;
         let mut skipped = 0usize;
         let mut failures = Vec::new();
 
@@ -89,26 +30,10 @@ mod tests {
                 .get("name")
                 .and_then(Yaml::as_str)
                 .unwrap_or("<unnamed>");
-            if name.contains("recursion_limit")
-                || name.contains("nesting_depth")
-                || name.contains("data_model_nesting")
-            {
-                skipped += 1;
-                continue;
-            }
-            if case.get("strictMode").and_then(Yaml::as_bool) == Some(true) {
-                skipped += 1;
-                continue;
-            }
-            if case.get("action").and_then(Yaml::as_str) != Some("validate")
+            if case.get("strictMode").and_then(Yaml::as_bool) == Some(true)
+                || case.get("action").and_then(Yaml::as_str) != Some("validate")
                 || case.get("protocolVersion").and_then(Yaml::as_str) != Some("1.0")
             {
-                skipped += 1;
-                continue;
-            }
-            eprintln!("case: {name}");
-            let catalogs = ValidatorCase(case).catalogs();
-            if catalogs.is_empty() {
                 skipped += 1;
                 continue;
             }
@@ -116,49 +41,24 @@ mod tests {
                 skipped += 1;
                 continue;
             };
-            if steps.iter().any(|step| step.get("expectError").is_some()) {
-                skipped += 1;
-                continue;
-            }
+            eprintln!("case: {name}");
+            ran_cases += 1;
+            let mut runner = V10ValidatorRunner::from_case(case);
             for step in steps {
-                let expect_error = step.get("expectError");
-                if expect_error
-                    .and_then(|error| error.as_str())
-                    .is_some_and(|error| error.contains("Circular"))
-                {
-                    skipped += 1;
-                    continue;
-                }
-                let messages = step
-                    .get("messages")
-                    .and_then(Yaml::as_sequence)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut saw_error = false;
-                for message in &messages {
-                    ran += 1;
-                    let value = serde_json::to_value(message).unwrap();
-                    let result = serde_json::from_value::<AgentToRendererMessage>(value.clone())
-                        .map_err(|error| error.to_string())
-                        .and_then(|message| {
-                            validate_agent_message_v10_with_catalogs(&message, &catalogs, "s1")
-                                .map_err(|error| error.to_string())
-                        });
-                    if let Err(error) = result {
-                        saw_error = true;
-                        let expected_validation = expect_error.is_some();
-                        if !expected_validation {
-                            failures.push(format!("{name}\nunexpected error: {error}"));
-                        }
-                    }
-                }
-                if expect_error.is_some() && !saw_error {
-                    failures.push(format!("{name}\nexpected an error, but validation passed"));
+                match runner.run_step(name, step) {
+                    Ok(count) => ran_messages += count,
+                    Err(failure) => failures.push(failure),
                 }
             }
         }
 
-        eprintln!("ran {ran} core validation messages, skipped {skipped}");
+        eprintln!(
+            "ran {ran_cases} core validation cases ({ran_messages} messages), skipped {skipped}"
+        );
+        assert_eq!(
+            ran_cases, 16,
+            "expected all 16 non-strict v1.0 cases to run"
+        );
         if !failures.is_empty() {
             panic!(
                 "{} core validation failures:\n\n{}",
