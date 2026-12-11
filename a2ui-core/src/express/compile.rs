@@ -1487,8 +1487,13 @@ impl Scope<'_> {
     }
 
     fn expand_macro(&mut self, call: &CallExpr, id: String) -> Result<String, ExpressError> {
-        let registry = self.macros.expect("checked above");
-        let definition = registry.get(&call.name).unwrap().clone();
+        let registry = self
+            .macros
+            .ok_or_else(|| ExpressError::validation(format!("unknown macro {}", call.name)))?;
+        let definition = registry
+            .get(&call.name)
+            .ok_or_else(|| ExpressError::validation(format!("unknown macro {}", call.name)))?
+            .clone();
 
         let mut values = HashMap::new();
         let mut positional = 0usize;
@@ -1596,8 +1601,17 @@ impl Scope<'_> {
                 ))
             })?;
             let kind = property.kind;
-            let resolved =
-                self.expand_template_value(value, id, name, kind, values, None, catalog_id)?;
+            let resolved = self.expand_template_value(
+                value,
+                TemplateValueContext {
+                    parent_id: id,
+                    property: name,
+                    kind,
+                    params: values,
+                    index: None,
+                    catalog_id,
+                },
+            )?;
             if let Some(map) = self.components[index].as_object_mut() {
                 map.insert(name.clone(), resolved);
             }
@@ -1606,34 +1620,27 @@ impl Scope<'_> {
         Ok(id.to_string())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn expand_template_value(
         &mut self,
         value: &TemplateValue,
-        parent_id: &str,
-        property: &str,
-        kind: PropertyKind,
-        params: &HashMap<String, Value>,
-        index: Option<usize>,
-        catalog_id: Option<&str>,
+        ctx: TemplateValueContext<'_>,
     ) -> Result<Value, ExpressError> {
         match value {
-            TemplateValue::Param(name) => params.get(name).cloned().ok_or_else(|| {
+            TemplateValue::Param(name) => ctx.params.get(name).cloned().ok_or_else(|| {
                 ExpressError::validation(format!("macro parameter {name:?} has no value"))
             }),
             TemplateValue::Literal(value) => match value {
-                Value::String(text) => Ok(Value::String(interpolate(text, params)?)),
+                Value::String(text) => Ok(Value::String(interpolate(text, ctx.params)?)),
                 other => Ok(other.clone()),
             },
             TemplateValue::Transform { source, op } => {
                 let value = self.expand_template_value(
                     source,
-                    parent_id,
-                    property,
-                    PropertyKind::Value,
-                    params,
-                    None,
-                    catalog_id,
+                    TemplateValueContext {
+                        kind: PropertyKind::Value,
+                        index: None,
+                        ..ctx
+                    },
                 )?;
                 let text = match value {
                     Value::String(text) => text,
@@ -1656,7 +1663,7 @@ impl Scope<'_> {
             TemplateValue::Path(path) => Ok(json!({"@path": path})),
             TemplateValue::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
-                let item_kind = if kind == PropertyKind::ChildList {
+                let item_kind = if ctx.kind == PropertyKind::ChildList {
                     PropertyKind::Child
                 } else {
                     PropertyKind::Value
@@ -1664,12 +1671,11 @@ impl Scope<'_> {
                 for (item_index, item) in items.iter().enumerate() {
                     values.push(self.expand_template_value(
                         item,
-                        parent_id,
-                        property,
-                        item_kind,
-                        params,
-                        Some(item_index),
-                        catalog_id,
+                        TemplateValueContext {
+                            kind: item_kind,
+                            index: Some(item_index),
+                            ..ctx
+                        },
                     )?);
                 }
                 Ok(Value::Array(values))
@@ -1681,30 +1687,39 @@ impl Scope<'_> {
                         key.clone(),
                         self.expand_template_value(
                             item,
-                            parent_id,
-                            property,
-                            PropertyKind::Value,
-                            params,
-                            None,
-                            catalog_id,
+                            TemplateValueContext {
+                                kind: PropertyKind::Value,
+                                index: None,
+                                ..ctx
+                            },
                         )?,
                     );
                 }
                 Ok(Value::Object(map))
             }
             TemplateValue::Component(template) => {
-                let child_id = match index {
-                    Some(index) => format!("{parent_id}_{property}_{index}"),
-                    None => format!("{parent_id}_{property}"),
+                let child_id = match ctx.index {
+                    Some(index) => format!("{}_{}_{}", ctx.parent_id, ctx.property, index),
+                    None => format!("{}_{}", ctx.parent_id, ctx.property),
                 };
-                self.expand_template_component(template, &child_id, params, catalog_id)?;
-                match kind {
+                self.expand_template_component(template, &child_id, ctx.params, ctx.catalog_id)?;
+                match ctx.kind {
                     PropertyKind::ChildList => Ok(Value::Array(vec![Value::String(child_id)])),
                     _ => Ok(Value::String(child_id)),
                 }
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct TemplateValueContext<'a> {
+    parent_id: &'a str,
+    property: &'a str,
+    kind: PropertyKind,
+    params: &'a HashMap<String, Value>,
+    index: Option<usize>,
+    catalog_id: Option<&'a str>,
 }
 
 fn validate_expression_names(expr: &Expr, catalogs: &CatalogSet) -> Result<(), ExpressError> {
@@ -1934,33 +1949,35 @@ fn set_segments(current: &mut Value, segments: &[&str], value: Value) {
     }
     let segment = segments[0];
     if let Ok(index) = segment.parse::<usize>() {
-        if !current.is_array() {
+        if !matches!(current, Value::Array(_)) {
             *current = Value::Array(Vec::new());
         }
-        let array = current.as_array_mut().expect("just made an array");
-        while array.len() <= index {
-            array.push(Value::Null);
-        }
-        if segments.len() == 1 {
-            array[index] = value;
-        } else {
-            if !array[index].is_object() && !array[index].is_array() {
-                array[index] = Value::Object(Map::new());
+        if let Value::Array(array) = current {
+            while array.len() <= index {
+                array.push(Value::Null);
             }
-            set_segments(&mut array[index], &segments[1..], value);
+            if segments.len() == 1 {
+                array[index] = value;
+            } else {
+                if !array[index].is_object() && !array[index].is_array() {
+                    array[index] = Value::Object(Map::new());
+                }
+                set_segments(&mut array[index], &segments[1..], value);
+            }
         }
     } else {
-        if !current.is_object() {
+        if !matches!(current, Value::Object(_)) {
             *current = Value::Object(Map::new());
         }
-        let object = current.as_object_mut().expect("just made an object");
-        if segments.len() == 1 {
-            object.insert(segment.to_string(), value);
-        } else {
-            let entry = object
-                .entry(segment.to_string())
-                .or_insert_with(|| Value::Object(Map::new()));
-            set_segments(entry, &segments[1..], value);
+        if let Value::Object(object) = current {
+            if segments.len() == 1 {
+                object.insert(segment.to_string(), value);
+            } else {
+                let entry = object
+                    .entry(segment.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                set_segments(entry, &segments[1..], value);
+            }
         }
     }
 }
