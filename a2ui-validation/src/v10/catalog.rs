@@ -1,3 +1,4 @@
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
 use crate::ValidationError;
@@ -95,8 +96,9 @@ fn build_ref_union(object: &serde_json::Map<String, Value>, section: &str) -> Va
             entries
                 .keys()
                 .map(|name| {
-                    let escaped = name.replace('~', "~0").replace('/', "~1");
-                    json!({"$ref": format!("#/{section}/{escaped}")})
+                    let pointer = name.replace('~', "~0").replace('/', "~1");
+                    let encoded = utf8_percent_encode(&pointer, NON_ALPHANUMERIC);
+                    json!({"$ref": format!("#/{section}/{encoded}")})
                 })
                 .collect()
         })
@@ -112,16 +114,14 @@ pub(super) fn normalize_catalog(catalog: &mut Value) {
     let Some(object) = catalog.as_object_mut() else {
         return;
     };
-    let (has_any_component, has_any_function) = object
-        .get("$defs")
-        .and_then(Value::as_object)
-        .map(|defs| {
-            (
-                defs.contains_key("anyComponent"),
-                defs.contains_key("anyFunction"),
-            )
-        })
-        .unwrap_or((false, false));
+    let (has_any_component, has_any_function) = match object.get("$defs") {
+        Some(Value::Object(defs)) => (
+            defs.contains_key("anyComponent"),
+            defs.contains_key("anyFunction"),
+        ),
+        Some(_) => return,
+        None => (false, false),
+    };
     if has_any_component && has_any_function {
         return;
     }

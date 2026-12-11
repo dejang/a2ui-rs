@@ -309,6 +309,3 @@ impl Default for StableSchemaRegistry {
         Self::new()
     }
 }
-
-#[cfg(test)]
-mod tests;

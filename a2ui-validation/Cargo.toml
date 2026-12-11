@@ -12,6 +12,7 @@ categories.workspace = true
 readme = "../README.md"
 
 [dependencies]
+percent-encoding = "2"
 unicode-ident = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }

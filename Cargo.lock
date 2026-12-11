@@ -29,6 +29,7 @@ name = "a2ui-validation"
 version = "0.3.0"
 dependencies = [
  "jsonschema",
+ "percent-encoding",
  "serde",
  "serde_json",
  "thiserror",

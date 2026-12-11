@@ -1,6 +1,7 @@
 #[cfg(test)]
-mod suite {
-    use super::super::*;
+mod tests {
+    use a2ui_validation::StableSchemaRegistry;
+    use serde_json::{json, Value};
 
     fn catalog() -> Value {
         json!({
@@ -128,6 +129,14 @@ mod suite {
                         "text": { "$ref": "common_types.json#/$defs/DynamicString" }
                     },
                     "required": ["component", "text"]
+                },
+                "\u{1D465}Label": {
+                    "type": "object",
+                    "properties": {
+                        "component": { "const": "\u{1D465}Label" },
+                        "text": { "$ref": "common_types.json#/$defs/DynamicString" }
+                    },
+                    "required": ["component", "text"]
                 }
             },
             "functions": {
@@ -145,10 +154,10 @@ mod suite {
                     },
                     "required": ["@call", "args"]
                 },
-                "ns/check~1": {
+                "ns/check~1%20%": {
                     "type": "object",
                     "returnType": "boolean",
-                    "properties": { "@call": { "const": "ns/check~1" } },
+                    "properties": { "@call": { "const": "ns/check~1%20%" } },
                     "required": ["@call"]
                 }
             }
@@ -175,6 +184,13 @@ mod suite {
                 "components": [{ "id": "greeting", "component": "Text", "text": "Hello" }]
             }
         });
+        let update_unicode = json!({
+            "version": "1.0",
+            "updateComponents": {
+                "surfaceId": "s1",
+                "components": [{ "id": "formula", "component": "\u{1D465}Label", "text": "x" }]
+            }
+        });
         let call_ping = json!({
             "version": "1.0",
             "callRendererFunction": {
@@ -186,13 +202,18 @@ mod suite {
             "version": "1.0",
             "callRendererFunction": {
                 "functionCallId": "fc_2",
-                "callFunction": { "@call": "ns/check~1", "catalogId": catalog_id }
+                "callFunction": { "@call": "ns/check~1%20%", "catalogId": catalog_id }
             }
         });
 
-        assert!(validate(&update_text, &base_catalog).is_ok());
-        assert!(validate(&call_ping, &base_catalog).is_ok());
-        assert!(validate(&call_escaped, &base_catalog).is_ok());
+        let text_result = validate(&update_text, &base_catalog);
+        assert!(text_result.is_ok(), "{text_result:?}");
+        let unicode_result = validate(&update_unicode, &base_catalog);
+        assert!(unicode_result.is_ok(), "{unicode_result:?}");
+        let ping_result = validate(&call_ping, &base_catalog);
+        assert!(ping_result.is_ok(), "{ping_result:?}");
+        let escaped_result = validate(&call_escaped, &base_catalog);
+        assert!(escaped_result.is_ok(), "{escaped_result:?}");
 
         let mut without_functions = base_catalog.clone();
         without_functions
