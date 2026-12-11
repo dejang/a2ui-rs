@@ -1,10 +1,12 @@
 mod catalog;
+mod component;
 mod composition;
+mod diagnostics;
 mod messages;
 
 use std::collections::HashMap;
 
-use jsonschema::{Retrieve, Uri};
+use jsonschema::{Resource, Retrieve, Uri};
 use serde_json::{json, Value};
 
 use crate::ValidationError;
@@ -186,8 +188,21 @@ impl StableSchemaRegistry {
             })
     }
 
-    fn compile(&self, schema: &Value) -> Result<jsonschema::Validator, Vec<ValidationError>> {
-        jsonschema::options()
+    pub(super) fn compile(
+        &self,
+        schema: &Value,
+    ) -> Result<jsonschema::Validator, Vec<ValidationError>> {
+        let root_id = schema.get("$id").and_then(Value::as_str);
+        let mut options = jsonschema::options();
+        for (uri, doc) in &self.documents {
+            if root_id == Some(uri.as_str()) {
+                continue;
+            }
+            if let Ok(resource) = Resource::from_contents(doc.clone()) {
+                options.with_resource(uri.clone(), resource);
+            }
+        }
+        options
             .with_retriever(self.retriever())
             .build(schema)
             .map_err(|error| {
@@ -330,4 +345,31 @@ impl Default for StableSchemaRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub(super) fn escape_json_pointer(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+pub(super) fn rebase_errors(errors: &mut [ValidationError], base: &str) {
+    for error in errors {
+        error.path = if error.path.is_empty() || error.path == "/" {
+            base.to_string()
+        } else if error.path.starts_with('/') {
+            format!("{base}{}", error.path)
+        } else {
+            format!("{base}/{}", error.path)
+        };
+    }
+}
+
+pub(super) fn is_uax31_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first != '_' && !unicode_ident::is_xid_start(first) {
+        return false;
+    }
+    chars.all(|character| character == '_' || unicode_ident::is_xid_continue(character))
 }
