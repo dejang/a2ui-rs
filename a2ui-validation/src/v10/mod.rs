@@ -128,6 +128,7 @@ impl StableSchemaRegistry {
     pub(super) fn with_catalog_override(&self, catalog: Value) -> Self {
         let mut registry = self.clone();
         registry.catalog = catalog;
+        normalize_catalog(&mut registry.catalog);
         registry
     }
 
@@ -427,5 +428,126 @@ mod tests {
         assert!(registry
             .validate_renderer_data_model(&json!({"version": "v1.0", "surfaces": {}}), "s1")
             .is_err());
+    }
+
+    fn catalog_without_defs() -> Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/no-defs-catalog.json",
+            "catalogId": "https://example.com/no-defs-catalog.json",
+            "protocolVersion": "1.0",
+            "components": {
+                "Text": {
+                    "type": "object",
+                    "properties": {
+                        "component": { "const": "Text" },
+                        "text": { "$ref": "common_types.json#/$defs/DynamicString" }
+                    },
+                    "required": ["component", "text"]
+                }
+            },
+            "functions": {
+                "ping": {
+                    "type": "object",
+                    "returnType": "void",
+                    "properties": {
+                        "@call": { "const": "ping" }
+                    },
+                    "required": ["@call"]
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn validates_agent_to_renderer_with_catalog_omitting_defs() {
+        let registry = StableSchemaRegistry::new();
+        let catalog_id = "https://example.com/no-defs-catalog.json";
+        let update_components = json!({
+            "version": "1.0",
+            "updateComponents": {
+                "surfaceId": "s1",
+                "components": [
+                    { "id": "greeting", "component": "Text", "text": "Hello" }
+                ]
+            }
+        });
+        let update_result = registry.validate_agent_to_renderer(
+            &update_components,
+            Some(catalog_id),
+            &|_| Some(catalog_without_defs()),
+            "s1",
+        );
+        assert!(
+            update_result.is_ok(),
+            "expected valid updateComponents: {update_result:?}"
+        );
+
+        let call_renderer = json!({
+            "version": "1.0",
+            "callRendererFunction": {
+                "functionCallId": "fc_1",
+                "callFunction": {
+                    "@call": "ping",
+                    "catalogId": catalog_id
+                }
+            }
+        });
+        let call_result = registry.validate_agent_to_renderer(
+            &call_renderer,
+            Some(catalog_id),
+            &|_| Some(catalog_without_defs()),
+            "s1",
+        );
+        assert!(
+            call_result.is_ok(),
+            "expected valid callRendererFunction: {call_result:?}"
+        );
+    }
+
+    #[test]
+    fn validates_renderer_to_agent_with_catalog_omitting_defs() {
+        let registry = StableSchemaRegistry::new();
+        let catalog_id = "https://example.com/no-defs-catalog.json";
+        let valid_call = json!({
+            "version": "1.0",
+            "callAgentFunction": {
+                "surfaceId": "s1",
+                "functionCallId": "fc_1",
+                "callFunction": {
+                    "@call": "ping",
+                    "catalogId": catalog_id
+                }
+            }
+        });
+        let valid_result = registry.validate_renderer_to_agent_with_catalog(
+            &valid_call,
+            catalog_without_defs(),
+            "s1",
+        );
+        assert!(
+            valid_result.is_ok(),
+            "expected valid callAgentFunction: {valid_result:?}"
+        );
+
+        let undeclared_call = json!({
+            "version": "1.0",
+            "callAgentFunction": {
+                "surfaceId": "s1",
+                "functionCallId": "fc_2",
+                "callFunction": {
+                    "@call": "unknownFn",
+                    "catalogId": catalog_id
+                }
+            }
+        });
+        let errors = registry
+            .validate_renderer_to_agent_with_catalog(&undeclared_call, catalog_without_defs(), "s1")
+            .unwrap_err();
+        assert!(!errors.is_empty());
+        assert!(
+            errors.iter().all(|error| error.code == "VALIDATION_FAILED"),
+            "expected VALIDATION_FAILED errors, got: {errors:?}"
+        );
     }
 }

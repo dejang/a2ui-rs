@@ -91,44 +91,67 @@ pub(super) fn normalize_catalog(catalog: &mut Value) {
     let Some(object) = catalog.as_object_mut() else {
         return;
     };
-    let components: Vec<Value> = object
-        .get("components")
+    let (has_any_component, has_any_function) = object
+        .get("$defs")
         .and_then(Value::as_object)
-        .map(|components| {
-            components
-                .keys()
-                .map(|name| json!({"$ref": format!("#/components/{name}")}))
-                .collect()
+        .map(|defs| {
+            (
+                defs.contains_key("anyComponent"),
+                defs.contains_key("anyFunction"),
+            )
         })
-        .unwrap_or_default();
-    let functions: Vec<Value> = object
-        .get("functions")
-        .and_then(Value::as_object)
-        .map(|functions| {
-            functions
-                .keys()
-                .map(|name| json!({"$ref": format!("#/functions/{name}")}))
-                .collect()
-        })
-        .unwrap_or_default();
+        .unwrap_or((false, false));
+    if has_any_component && has_any_function {
+        return;
+    }
+    let components = (!has_any_component).then(|| {
+        object
+            .get("components")
+            .and_then(Value::as_object)
+            .map(|components| {
+                components
+                    .keys()
+                    .map(|name| json!({"$ref": format!("#/components/{name}")}))
+                    .collect::<Vec<Value>>()
+            })
+            .unwrap_or_default()
+    });
+    let functions = (!has_any_function).then(|| {
+        object
+            .get("functions")
+            .and_then(Value::as_object)
+            .map(|functions| {
+                functions
+                    .keys()
+                    .map(|name| json!({"$ref": format!("#/functions/{name}")}))
+                    .collect::<Vec<Value>>()
+            })
+            .unwrap_or_default()
+    });
     let defs = object
         .entry("$defs".to_string())
         .or_insert_with(|| json!({}));
     if let Some(defs) = defs.as_object_mut() {
-        defs.entry("anyComponent".to_string()).or_insert_with(|| {
-            if components.is_empty() {
-                json!({"not": {}})
-            } else {
-                json!({"oneOf": components})
-            }
-        });
-        defs.entry("anyFunction".to_string()).or_insert_with(|| {
-            if functions.is_empty() {
-                json!({"not": {}})
-            } else {
-                json!({"oneOf": functions})
-            }
-        });
+        if let Some(components) = components {
+            defs.insert(
+                "anyComponent".to_string(),
+                if components.is_empty() {
+                    json!({"not": {}})
+                } else {
+                    json!({"oneOf": components})
+                },
+            );
+        }
+        if let Some(functions) = functions {
+            defs.insert(
+                "anyFunction".to_string(),
+                if functions.is_empty() {
+                    json!({"not": {}})
+                } else {
+                    json!({"oneOf": functions})
+                },
+            );
+        }
     }
 }
 
