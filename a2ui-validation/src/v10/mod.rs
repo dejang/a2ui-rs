@@ -368,16 +368,15 @@ mod tests {
                 "dataModel": { "greeting": "Hello" }
             }
         });
-        registry
-            .validate_agent_to_renderer(
-                &message,
-                message
-                    .pointer("/createSurface/catalogId")
-                    .and_then(Value::as_str),
-                &|_| Some(catalog()),
-                "s1",
-            )
-            .unwrap();
+        let result = registry.validate_agent_to_renderer(
+            &message,
+            message
+                .pointer("/createSurface/catalogId")
+                .and_then(Value::as_str),
+            &|_| Some(catalog()),
+            "s1",
+        );
+        assert!(result.is_ok(), "expected valid createSurface: {result:?}");
     }
 
     #[test]

@@ -189,6 +189,7 @@ mod catalog_ref_tests {
                 }
             }
         });
-        StableSchemaRegistry::new().with_catalog(catalog).unwrap();
+        let result = StableSchemaRegistry::new().with_catalog(catalog);
+        assert!(result.is_ok());
     }
 }
