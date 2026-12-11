@@ -1,9 +1,11 @@
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use std::collections::HashSet;
+
+use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
 use crate::ValidationError;
 
-use super::StableSchemaRegistry;
+use super::{escape_json_pointer, StableSchemaRegistry};
 
 pub(super) struct CatalogValidator<'a> {
     registry: &'a StableSchemaRegistry,
@@ -160,6 +162,247 @@ pub(super) fn permissive_catalog(
             "anyFunction": any_function
         }
     })
+}
+
+pub(super) struct ComponentSchemaInfo {
+    pub(super) custom_keys: HashSet<&'static str>,
+    pub(super) checkable: bool,
+    pub(super) declares_id: bool,
+    pub(super) known_properties: HashSet<String>,
+    pub(super) allows_additional: bool,
+}
+
+impl ComponentSchemaInfo {
+    pub(super) fn inspect(comp_schema: &Value, catalog: &Value) -> Self {
+        let mut info = Self {
+            custom_keys: HashSet::new(),
+            checkable: false,
+            declares_id: false,
+            known_properties: HashSet::new(),
+            allows_additional: false,
+        };
+        let local_defs = catalog.get("$defs").and_then(Value::as_object);
+        let mut visited = HashSet::new();
+        let mut stack = vec![comp_schema];
+        while let Some(schema) = stack.pop() {
+            let Some(map) = schema.as_object() else {
+                continue;
+            };
+            if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+                if reference.ends_with("/Checkable") {
+                    info.checkable = true;
+                    info.known_properties.insert("@checks".to_string());
+                } else if reference.ends_with("/ComponentCommon") {
+                    info.declares_id = true;
+                    for key in ["id", "@catalogId", "@accessibility", "@metadata"] {
+                        info.known_properties.insert(key.to_string());
+                    }
+                } else if let Some(def_name) = reference
+                    .strip_prefix("#/$defs/")
+                    .or_else(|| reference.strip_prefix("catalog.json#/$defs/"))
+                    .and_then(|rest| rest.split('/').next())
+                    .filter(|name| !name.is_empty())
+                {
+                    if visited.insert(def_name.to_string()) {
+                        if let Some(def) = local_defs.and_then(|defs| defs.get(def_name)) {
+                            stack.push(def);
+                        }
+                    }
+                }
+            }
+            if let Some(props) = map.get("properties").and_then(Value::as_object) {
+                let has_inline_id = props.contains_key("id");
+                if has_inline_id {
+                    info.declares_id = true;
+                }
+                for (key, prop_schema) in props {
+                    info.known_properties.insert(key.clone());
+                    match key.as_str() {
+                        "@checks" => info.checkable = true,
+                        "checks" => {
+                            if is_standard_mixin_property("checks", prop_schema, has_inline_id) {
+                                info.checkable = true;
+                            } else {
+                                info.custom_keys.insert("checks");
+                            }
+                        }
+                        "metadata"
+                            if !is_standard_mixin_property(
+                                "metadata",
+                                prop_schema,
+                                has_inline_id,
+                            ) =>
+                        {
+                            info.custom_keys.insert("metadata");
+                        }
+                        "catalogId"
+                            if !is_standard_mixin_property(
+                                "catalogId",
+                                prop_schema,
+                                has_inline_id,
+                            ) =>
+                        {
+                            info.custom_keys.insert("catalogId");
+                        }
+                        "accessibility"
+                            if !is_standard_mixin_property(
+                                "accessibility",
+                                prop_schema,
+                                has_inline_id,
+                            ) =>
+                        {
+                            info.custom_keys.insert("accessibility");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !info.declares_id {
+                if let Some(required) = map.get("required").and_then(Value::as_array) {
+                    for item in required {
+                        if item.as_str() == Some("id") {
+                            info.declares_id = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if map
+                .get("additionalProperties")
+                .is_some_and(|value| value != &Value::Bool(false))
+                || map.contains_key("patternProperties")
+            {
+                info.allows_additional = true;
+            }
+            for combiner in ["allOf", "anyOf", "oneOf"] {
+                if let Some(branches) = map.get(combiner).and_then(Value::as_array) {
+                    stack.extend(branches);
+                }
+            }
+        }
+        info
+    }
+}
+
+pub(super) fn custom_envelope_keys(catalog: &Value, component_type: &str) -> HashSet<&'static str> {
+    let Some(comp_schema) = catalog
+        .get("components")
+        .and_then(Value::as_object)
+        .and_then(|components| components.get(component_type))
+    else {
+        return HashSet::new();
+    };
+    ComponentSchemaInfo::inspect(comp_schema, catalog).custom_keys
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum AnyComponentCheck {
+    Allowed,
+    Disallowed,
+    NeedsSchemaCheck,
+}
+
+pub(super) fn check_any_component(catalog: &Value, component_type: &str) -> AnyComponentCheck {
+    let Some(any_comp) = catalog.pointer("/$defs/anyComponent") else {
+        return AnyComponentCheck::Allowed;
+    };
+    if any_comp == &Value::Bool(false) || any_comp.get("not") == Some(&json!({})) {
+        return AnyComponentCheck::Disallowed;
+    }
+    if let Some(reference) = any_comp.get("$ref").and_then(Value::as_str) {
+        return match component_ref_segment(reference) {
+            Some(segment) => {
+                if segment_matches_component(segment, component_type) {
+                    AnyComponentCheck::Allowed
+                } else {
+                    AnyComponentCheck::Disallowed
+                }
+            }
+            None => AnyComponentCheck::NeedsSchemaCheck,
+        };
+    }
+    let Some(branches) = any_comp
+        .get("oneOf")
+        .or_else(|| any_comp.get("anyOf"))
+        .and_then(Value::as_array)
+    else {
+        return AnyComponentCheck::NeedsSchemaCheck;
+    };
+    if branches.is_empty() {
+        return AnyComponentCheck::Disallowed;
+    }
+    let mut matched = false;
+    for branch in branches {
+        let Some(segment) = branch
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(component_ref_segment)
+        else {
+            return AnyComponentCheck::NeedsSchemaCheck;
+        };
+        if segment_matches_component(segment, component_type) {
+            matched = true;
+        }
+    }
+    if matched {
+        AnyComponentCheck::Allowed
+    } else {
+        AnyComponentCheck::Disallowed
+    }
+}
+
+fn is_standard_mixin_property(prop_name: &str, prop_schema: &Value, has_inline_id: bool) -> bool {
+    let Some(map) = prop_schema.as_object() else {
+        return false;
+    };
+    let reference = map.get("$ref").and_then(Value::as_str);
+    match prop_name {
+        "accessibility" | "@accessibility" => {
+            reference.is_some_and(|r| r.ends_with("/AccessibilityAttributes"))
+        }
+        "checks" | "@checks" => {
+            if reference.is_some_and(|r| r.ends_with("/Checkable")) {
+                return true;
+            }
+            map.get("items")
+                .and_then(|items| items.get("$ref"))
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.ends_with("/CheckRule"))
+        }
+        "metadata" | "@metadata" => {
+            if reference.is_some_and(|r| r.ends_with("/ComponentCommonMetadata")) {
+                return true;
+            }
+            let props = map.get("properties").and_then(Value::as_object);
+            (has_inline_id || prop_name == "@metadata")
+                && map.get("type").and_then(Value::as_str) == Some("object")
+                && props.is_some_and(|p| p.len() == 1 && p.contains_key("extensions"))
+        }
+        "catalogId" | "@catalogId" => {
+            (has_inline_id || prop_name == "@catalogId")
+                && map.get("type").and_then(Value::as_str) == Some("string")
+        }
+        _ => false,
+    }
+}
+
+fn component_ref_segment(reference: &str) -> Option<&str> {
+    reference
+        .strip_prefix("#/components/")
+        .or_else(|| reference.strip_prefix("catalog.json#/components/"))
+}
+
+fn segment_matches_component(segment: &str, component_type: &str) -> bool {
+    if segment == component_type
+        || segment == encode_ref_segment(component_type)
+        || segment == escape_json_pointer(component_type)
+    {
+        return true;
+    }
+    percent_decode_str(segment)
+        .decode_utf8()
+        .ok()
+        .is_some_and(|decoded| decoded.replace("~1", "/").replace("~0", "~") == component_type)
 }
 
 #[cfg(test)]

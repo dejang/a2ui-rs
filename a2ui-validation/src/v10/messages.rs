@@ -2,8 +2,9 @@ use serde_json::{json, Map, Value};
 
 use crate::ValidationError;
 
-use super::catalog::encode_ref_segment;
-use super::StableSchemaRegistry;
+use super::catalog::{custom_envelope_keys, encode_ref_segment};
+use super::component::ComponentValidator;
+use super::{escape_json_pointer, rebase_errors, StableSchemaRegistry};
 
 pub(super) struct AgentMessageValidator<'a> {
     registry: &'a StableSchemaRegistry,
@@ -24,7 +25,10 @@ impl<'a> AgentMessageValidator<'a> {
         surface_default: Option<&str>,
         resolve_catalog: &dyn Fn(Option<&str>) -> Option<Value>,
     ) -> Result<(), Vec<ValidationError>> {
-        let envelope = self.registry.document("agent_to_renderer.json")?.clone();
+        let mut envelope = self.registry.document("agent_to_renderer.json")?.clone();
+        if let Some(component_def) = envelope.pointer_mut("/$defs/Component") {
+            *component_def = json!({});
+        }
         let envelope_registry = self
             .registry
             .with_permissive_catalog()
@@ -60,10 +64,6 @@ impl<'a> AgentMessageValidator<'a> {
             components.extend(list.iter().enumerate());
         }
 
-        for (index, component) in &components {
-            self.validate_component_identifiers(*index, component, &mut errors);
-        }
-
         for (index, component) in components {
             self.validate_indexed_component(
                 index,
@@ -93,36 +93,6 @@ impl<'a> AgentMessageValidator<'a> {
         }
     }
 
-    fn validate_component_identifiers(
-        &self,
-        index: usize,
-        component: &Value,
-        errors: &mut Vec<ValidationError>,
-    ) {
-        if let Some(id) = component.get("id").and_then(Value::as_str) {
-            if !is_uax31_identifier(id) {
-                errors.push(ValidationError {
-                    code: "VALIDATION_FAILED".to_string(),
-                    surface_id: self.surface_id.to_string(),
-                    path: format!("/components/{index}/id"),
-                    message: format!("Component id '{id}' must be a valid UAX #31 identifier"),
-                });
-            }
-        }
-        if let Some(component_type) = component.get("component").and_then(Value::as_str) {
-            if !is_uax31_identifier(component_type) {
-                errors.push(ValidationError {
-                    code: "VALIDATION_FAILED".to_string(),
-                    surface_id: self.surface_id.to_string(),
-                    path: format!("/components/{index}/component"),
-                    message: format!(
-                        "Component type '{component_type}' must be a valid UAX #31 identifier"
-                    ),
-                });
-            }
-        }
-    }
-
     fn validate_indexed_component(
         &self,
         index: usize,
@@ -131,26 +101,67 @@ impl<'a> AgentMessageValidator<'a> {
         resolve_catalog: &dyn Fn(Option<&str>) -> Option<Value>,
         errors: &mut Vec<ValidationError>,
     ) {
-        let explicit = component.get("@catalogId").and_then(Value::as_str);
-        let Some(catalog) = resolve_catalog(explicit.or(surface_default)) else {
+        let component_path = format!("/components/{index}");
+        let Some(map) = component.as_object() else {
             errors.push(ValidationError {
-                code: "CATALOG_NOT_FOUND".to_string(),
+                code: "VALIDATION_FAILED".to_string(),
                 surface_id: self.surface_id.to_string(),
-                path: format!("/components/{index}/@catalogId"),
-                message: format!(
-                    "no catalog resolved for component {:?}",
-                    component.get("component").and_then(Value::as_str)
-                ),
+                path: component_path,
+                message: "Component must be an object.".to_string(),
             });
             return;
         };
-        let component_path = format!("/components/{index}");
+        let default_catalog = resolve_catalog(surface_default);
+        let component_type = map.get("component").and_then(Value::as_str);
+        let (catalog_ref, catalog_key, routed_legacy_catalog_id) = match map.get("@catalogId") {
+            Some(Value::String(id)) => (Some(id.as_str()), Some("@catalogId"), false),
+            Some(_) => (None, Some("@catalogId"), false),
+            None => {
+                let custom_bare_catalog = default_catalog
+                    .as_ref()
+                    .zip(component_type)
+                    .is_some_and(|(cat, ty)| custom_envelope_keys(cat, ty).contains("catalogId"));
+                if custom_bare_catalog {
+                    (None, None, false)
+                } else {
+                    match map.get("catalogId") {
+                        Some(Value::String(id)) => (Some(id.as_str()), Some("catalogId"), true),
+                        Some(_) => (None, Some("catalogId"), true),
+                        None => (None, None, false),
+                    }
+                }
+            }
+        };
+
+        let catalog = match catalog_ref {
+            Some(id) => resolve_catalog(Some(id)),
+            None => default_catalog,
+        };
+
+        let Some(catalog) = catalog else {
+            let mut header_errors = Vec::new();
+            ComponentValidator::new(self.registry, self.surface_id)
+                .with_routed_legacy_catalog_id(routed_legacy_catalog_id)
+                .validate_header_without_catalog(map, &mut header_errors);
+            rebase_errors(&mut header_errors, &component_path);
+            errors.extend(header_errors);
+            let key = catalog_key.unwrap_or("@catalogId");
+            errors.push(ValidationError {
+                code: "CATALOG_NOT_FOUND".to_string(),
+                surface_id: self.surface_id.to_string(),
+                path: format!("{component_path}/{key}"),
+                message: format!("no catalog resolved for component {:?}", component_type),
+            });
+            return;
+        };
         let registry = self
             .registry
             .with_catalog_override(catalog.clone())
             .with_envelope_function_call();
-        let scoped = AgentMessageValidator::new(&registry, self.surface_id);
-        if let Err(mut component_errors) = scoped.validate_component(component) {
+        if let Err(mut component_errors) = ComponentValidator::new(&registry, self.surface_id)
+            .with_routed_legacy_catalog_id(routed_legacy_catalog_id)
+            .validate(component)
+        {
             rebase_errors(&mut component_errors, &component_path);
             errors.extend(component_errors);
         }
@@ -162,7 +173,7 @@ impl<'a> AgentMessageValidator<'a> {
             resolve_catalog,
             errors,
         };
-        walk.walk_component(component, &component_path);
+        walk.walk_component(component, &component_path, routed_legacy_catalog_id);
     }
 
     fn validate_renderer_function_call(
@@ -219,20 +230,7 @@ impl<'a> AgentMessageValidator<'a> {
     }
 
     pub(super) fn validate_component(&self, component: &Value) -> Result<(), Vec<ValidationError>> {
-        let schema = json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$id": format!("{}__component.json", self.registry.base_uri()),
-            "allOf": [
-                { "$ref": "common_types.json#/$defs/ComponentCommon" },
-                { "$ref": "catalog.json#/$defs/anyComponent" },
-                {
-                    "type": "object",
-                    "properties": { "component": { "not": { "const": "Surface" } } }
-                }
-            ],
-            "unevaluatedProperties": false
-        });
-        self.registry.run(&schema, component, self.surface_id)
+        ComponentValidator::new(self.registry, self.surface_id).validate(component)
     }
 
     pub(super) fn validate_function_call(&self, call: &Value) -> Result<(), Vec<ValidationError>> {
@@ -345,15 +343,28 @@ struct FunctionCallWalk<'a> {
 }
 
 impl<'a> FunctionCallWalk<'a> {
-    fn walk_component(&mut self, component: &Value, component_path: &str) {
+    fn walk_component(
+        &mut self,
+        component: &Value,
+        component_path: &str,
+        routed_legacy_catalog_id: bool,
+    ) {
         let Some(map) = component.as_object() else {
             return;
         };
-        self.walk_object_children(
-            map,
-            component_path,
-            &["id", "component", "@catalogId", "@metadata"],
-        );
+        let custom = map
+            .get("component")
+            .and_then(Value::as_str)
+            .map(|ty| custom_envelope_keys(self.component_catalog, ty))
+            .unwrap_or_default();
+        let mut skip = vec!["id", "component", "@catalogId", "@metadata"];
+        if routed_legacy_catalog_id || !custom.contains("catalogId") {
+            skip.push("catalogId");
+        }
+        if !custom.contains("metadata") {
+            skip.push("metadata");
+        }
+        self.walk_object_children(map, component_path, &skip);
     }
 
     fn walk_object_children(&mut self, map: &Map<String, Value>, base_path: &str, skip: &[&str]) {
@@ -361,7 +372,7 @@ impl<'a> FunctionCallWalk<'a> {
             if skip.contains(&key.as_str()) {
                 continue;
             }
-            let escaped = key.replace('~', "~0").replace('/', "~1");
+            let escaped = escape_json_pointer(key);
             let child_path = format!("{base_path}/{escaped}");
             self.walk_value(value, &child_path);
         }
@@ -487,27 +498,4 @@ impl<'a> FunctionCallWalk<'a> {
             },
         }
     }
-}
-
-fn rebase_errors(errors: &mut [ValidationError], base: &str) {
-    for error in errors {
-        error.path = if error.path.is_empty() || error.path == "/" {
-            base.to_string()
-        } else if error.path.starts_with('/') {
-            format!("{base}{}", error.path)
-        } else {
-            format!("{base}/{}", error.path)
-        };
-    }
-}
-
-fn is_uax31_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if first != '_' && !unicode_ident::is_xid_start(first) {
-        return false;
-    }
-    chars.all(|character| character == '_' || unicode_ident::is_xid_continue(character))
 }
