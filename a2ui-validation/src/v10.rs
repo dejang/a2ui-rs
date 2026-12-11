@@ -58,11 +58,11 @@ impl Retrieve for LocalRetriever {
             "renderer_capabilities.json",
         ] {
             if file.starts_with(name) {
-                return Ok(self
+                return self
                     .documents
                     .get(&format!("{BASE}{name}"))
                     .cloned()
-                    .expect("vendored schema must be registered"));
+                    .ok_or_else(|| format!("vendored schema not registered: {name}").into());
             }
         }
         Err(format!("refusing to resolve non-local schema reference: {raw}").into())
@@ -82,7 +82,10 @@ impl StableSchemaRegistry {
             ("agent_capabilities.json", AGENT_CAPABILITIES),
             ("renderer_capabilities.json", RENDERER_CAPABILITIES),
         ] {
-            let value: Value = serde_json::from_str(text).expect("vendored schema is valid JSON");
+            let value: Value = match serde_json::from_str(text) {
+                Ok(value) => value,
+                Err(err) => panic!("vendored schema {name} is not valid JSON: {err}"),
+            };
             documents.insert(format!("{BASE}{name}"), value);
         }
         Self {
@@ -117,10 +120,15 @@ impl StableSchemaRegistry {
         }
     }
 
-    fn document(&self, name: &str) -> &Value {
-        self.documents
-            .get(&format!("{BASE}{name}"))
-            .expect("vendored schema must be registered")
+    fn document(&self, name: &str) -> Result<&Value, Vec<ValidationError>> {
+        self.documents.get(&format!("{BASE}{name}")).ok_or_else(|| {
+            vec![ValidationError {
+                code: "SCHEMA_NOT_FOUND".to_string(),
+                surface_id: String::new(),
+                path: String::new(),
+                message: format!("vendored schema not registered: {name}"),
+            }]
+        })
     }
 
     fn compile(&self, schema: &Value) -> Result<jsonschema::Validator, Vec<ValidationError>> {
@@ -196,7 +204,7 @@ impl StableSchemaRegistry {
                 ),
             }]);
         }
-        let schema = self.document("catalog_definition.json").clone();
+        let schema = self.document("catalog_definition.json")?.clone();
         self.run(&schema, catalog, surface_id)
             .map_err(|mut errors| {
                 for error in &mut errors {
@@ -219,7 +227,7 @@ impl StableSchemaRegistry {
         resolve_catalog: &dyn Fn(Option<&str>) -> Option<Value>,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let envelope = self.document("agent_to_renderer.json").clone();
+        let envelope = self.document("agent_to_renderer.json")?.clone();
         // The envelope is validated with a permissive catalog so mixed surfaces
         // pass structural checks; each component and function call is validated
         // against its own catalog below.
@@ -550,7 +558,7 @@ impl StableSchemaRegistry {
         message: &Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let envelope = self.document("renderer_to_agent.json").clone();
+        let envelope = self.document("renderer_to_agent.json")?.clone();
         self.run(&envelope, message, surface_id)
     }
 
@@ -577,7 +585,7 @@ impl StableSchemaRegistry {
         message: &Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let schema = self.document("renderer_data_model.json").clone();
+        let schema = self.document("renderer_data_model.json")?.clone();
         self.run(&schema, message, surface_id)
     }
 
@@ -587,7 +595,7 @@ impl StableSchemaRegistry {
         capabilities: &Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let schema = self.document("renderer_capabilities.json").clone();
+        let schema = self.document("renderer_capabilities.json")?.clone();
         self.run(&schema, capabilities, surface_id)
     }
 
@@ -597,7 +605,7 @@ impl StableSchemaRegistry {
         capabilities: &Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        let schema = self.document("agent_capabilities.json").clone();
+        let schema = self.document("agent_capabilities.json")?.clone();
         self.run(&schema, capabilities, surface_id)
     }
 }

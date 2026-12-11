@@ -230,7 +230,9 @@ fn tokenize(source: &str) -> Result<Vec<Token>, ExpressError> {
                         ))
                         .at(source, (offset, char_offset(&chars, i, source.len())))
                     })?;
-                    if float.fract() == 0.0 && float >= i64::MIN as f64 && float <= i64::MAX as f64
+                    if matches!(float.fract().classify(), std::num::FpCategory::Zero)
+                        && float >= i64::MIN as f64
+                        && float <= i64::MAX as f64
                     {
                         serde_json::Number::from(float as i64)
                     } else {

@@ -152,31 +152,34 @@ fn set_segments(current: &mut Value, segments: &[String], value: Value) -> Resul
     }
     let segment = &segments[0];
     if let Ok(index) = segment.parse::<usize>() {
-        if !current.is_array() {
+        if !matches!(current, Value::Array(_)) {
             *current = Value::Array(Vec::new());
         }
-        let array = current.as_array_mut().expect("array");
-        if index > 10_000 {
-            return Err("array index is too large".to_string());
+        if let Value::Array(array) = current {
+            if index > 10_000 {
+                return Err("array index is too large".to_string());
+            }
+            while array.len() <= index {
+                array.push(Value::Null);
+            }
+            return set_segments(&mut array[index], &segments[1..], value);
         }
-        while array.len() <= index {
-            array.push(Value::Null);
-        }
-        set_segments(&mut array[index], &segments[1..], value)
+        Ok(())
     } else {
-        if !current.is_object() {
+        if !matches!(current, Value::Object(_)) {
             *current = Value::Object(Map::new());
         }
-        let map = current.as_object_mut().expect("object");
-        if segments.len() == 1 {
-            map.insert(segment.clone(), value);
-            Ok(())
-        } else {
+        if let Value::Object(map) = current {
+            if segments.len() == 1 {
+                map.insert(segment.clone(), value);
+                return Ok(());
+            }
             let entry = map
                 .entry(segment.clone())
                 .or_insert_with(|| Value::Object(Map::new()));
-            set_segments(entry, &segments[1..], value)
+            return set_segments(entry, &segments[1..], value);
         }
+        Ok(())
     }
 }
 

@@ -83,13 +83,13 @@ pub fn parse_client_message_auto(raw_json: &[u8]) -> Result<ParsedClientMessage,
         "v0.9" | "v0.9.1" => {
             let msg: a2ui_types::v09::client_to_server::ClientToServerMessage =
                 serde_json::from_value(value).map_err(A2uiError::Serialization)?;
-            Ok(ParsedClientMessage::V09(msg))
+            Ok(ParsedClientMessage::V09(Box::new(msg)))
         }
         "1.0" => {
             let msg: a2ui_types::v10::renderer_to_agent::RendererToAgentMessage =
                 serde_json::from_value(value).map_err(A2uiError::Serialization)?;
             msg.validate_shape().map_err(A2uiError::Other)?;
-            Ok(ParsedClientMessage::V10(msg))
+            Ok(ParsedClientMessage::V10(Box::new(msg)))
         }
         "v1.0" => Err(A2uiError::Other(
             "draft A2UI version \"v1.0\" is not supported; stable A2UI 1.0 uses \"1.0\""
@@ -102,15 +102,10 @@ pub fn parse_client_message_auto(raw_json: &[u8]) -> Result<ParsedClientMessage,
 }
 
 /// A parsed client-to-server message tagged with its version.
-///
-/// Variants differ in size because v0.9 and v1.0 messages have different shapes;
-/// this enum is only constructed during parsing and matched once, so the size
-/// difference is acceptable.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedClientMessage {
-    V09(a2ui_types::v09::client_to_server::ClientToServerMessage),
-    V10(a2ui_types::v10::renderer_to_agent::RendererToAgentMessage),
+    V09(Box<a2ui_types::v09::client_to_server::ClientToServerMessage>),
+    V10(Box<a2ui_types::v10::renderer_to_agent::RendererToAgentMessage>),
 }
 
 impl ParsedClientMessage {
@@ -218,7 +213,9 @@ pub fn validate_agent_message_v10_with_catalogs(
         .cloned()
         .or_else(|| sole_unique.clone())
         .or_else(|| catalogs.values().next().cloned())
-        .expect("non-empty catalog map");
+        .ok_or_else(|| {
+            A2uiError::CatalogNotFound("no catalogs supplied for validation".to_string())
+        })?;
 
     let registry = a2ui_validation::StableSchemaRegistry::new()
         .with_catalog(base)
