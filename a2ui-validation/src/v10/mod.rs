@@ -142,6 +142,28 @@ impl StableSchemaRegistry {
         self.with_catalog_override(catalog)
     }
 
+    pub(super) fn with_envelope_function_call(&self) -> Self {
+        let mut registry = self.clone();
+        let common_types_key = format!("{}common_types.json", self.base_uri);
+        if let Some(function_call) = registry
+            .documents
+            .get_mut(&common_types_key)
+            .and_then(|doc| doc.pointer_mut("/$defs/FunctionCall"))
+        {
+            *function_call = json!({
+                "type": "object",
+                "properties": {
+                    "@call": { "type": "string" },
+                    "args": {},
+                    "catalogId": {}
+                },
+                "required": ["@call"],
+                "additionalProperties": false
+            });
+        }
+        registry
+    }
+
     fn retriever(&self) -> LocalRetriever {
         LocalRetriever {
             base_uri: self.base_uri.clone(),
