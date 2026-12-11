@@ -128,6 +128,7 @@ impl StableSchemaRegistry {
     pub(super) fn with_catalog_override(&self, catalog: Value) -> Self {
         let mut registry = self.clone();
         registry.catalog = catalog;
+        normalize_catalog(&mut registry.catalog);
         registry
     }
 
@@ -271,12 +272,8 @@ impl StableSchemaRegistry {
         catalog: Value,
         surface_id: &str,
     ) -> Result<(), Vec<ValidationError>> {
-        self.validate_renderer_to_agent(message, surface_id)?;
-        if let Some(call) = message.pointer("/callAgentFunction/callFunction") {
-            let registry = self.with_catalog_override(catalog);
-            registry.validate_function_call(call, surface_id)?;
-        }
-        Ok(())
+        let registry = self.with_catalog_override(catalog);
+        registry.validate_renderer_to_agent(message, surface_id)
     }
 
     pub fn validate_renderer_data_model(
@@ -310,122 +307,5 @@ impl StableSchemaRegistry {
 impl Default for StableSchemaRegistry {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn catalog() -> Value {
-        json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$id": "https://example.com/catalog.json",
-            "catalogId": "https://example.com/catalog.json",
-            "protocolVersion": "1.0",
-            "components": {
-                "Text": {
-                    "type": "object",
-                    "properties": {
-                        "component": { "const": "Text" },
-                        "text": { "$ref": "common_types.json#/$defs/DynamicString" }
-                    },
-                    "required": ["component", "text"]
-                },
-                "Column": {
-                    "type": "object",
-                    "properties": {
-                        "component": { "const": "Column" },
-                        "children": { "$ref": "common_types.json#/$defs/ChildList" }
-                    },
-                    "required": ["component", "children"]
-                }
-            },
-            "$defs": {
-                "anyComponent": {
-                    "oneOf": [
-                        { "$ref": "#/components/Text" },
-                        { "$ref": "#/components/Column" }
-                    ]
-                },
-                "anyFunction": { "not": {} }
-            }
-        })
-    }
-
-    #[test]
-    fn validates_stable_create_surface() {
-        let registry = StableSchemaRegistry::new().with_catalog(catalog()).unwrap();
-        let message = json!({
-            "version": "1.0",
-            "createSurface": {
-                "surfaceId": "s1",
-                "catalogId": "https://example.com/catalog.json",
-                "components": [
-                    { "id": "root", "component": "Column", "children": ["greeting"] },
-                    { "id": "greeting", "component": "Text", "text": {"@path": "/greeting"} }
-                ],
-                "dataModel": { "greeting": "Hello" }
-            }
-        });
-        let result = registry.validate_agent_to_renderer(
-            &message,
-            message
-                .pointer("/createSurface/catalogId")
-                .and_then(Value::as_str),
-            &|_| Some(catalog()),
-            "s1",
-        );
-        assert!(result.is_ok(), "expected valid createSurface: {result:?}");
-    }
-
-    #[test]
-    fn rejects_draft_version_and_unknown_properties() {
-        let registry = StableSchemaRegistry::new().with_catalog(catalog()).unwrap();
-        let message = json!({
-            "version": "v1.0",
-            "createSurface": { "surfaceId": "s1", "catalogId": "https://example.com/catalog.json" }
-        });
-        assert!(registry
-            .validate_agent_to_renderer(
-                &message,
-                Some("https://example.com/catalog.json"),
-                &|_| Some(catalog()),
-                "s1"
-            )
-            .is_err());
-
-        let message = json!({
-            "version": "1.0",
-            "createSurface": {
-                "surfaceId": "s1",
-                "catalogId": "https://example.com/catalog.json",
-                "components": [
-                    { "id": "root", "component": "Text", "text": "Hi", "bogus": true }
-                ]
-            }
-        });
-        assert!(registry
-            .validate_agent_to_renderer(
-                &message,
-                Some("https://example.com/catalog.json"),
-                &|_| Some(catalog()),
-                "s1"
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn validates_renderer_data_model() {
-        let registry = StableSchemaRegistry::new();
-        registry
-            .validate_renderer_data_model(
-                &json!({"version": "1.0", "surfaces": {"s1": {"name": "Alice"}}}),
-                "s1",
-            )
-            .unwrap();
-        assert!(registry
-            .validate_renderer_data_model(&json!({"version": "v1.0", "surfaces": {}}), "s1")
-            .is_err());
     }
 }

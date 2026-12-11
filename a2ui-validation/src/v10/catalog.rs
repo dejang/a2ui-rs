@@ -1,3 +1,4 @@
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
 use crate::ValidationError;
@@ -87,48 +88,55 @@ impl<'a> CatalogValidator<'a> {
     }
 }
 
+fn build_ref_union(object: &serde_json::Map<String, Value>, section: &str) -> Value {
+    let refs: Vec<Value> = object
+        .get(section)
+        .and_then(Value::as_object)
+        .map(|entries| {
+            entries
+                .keys()
+                .map(|name| {
+                    let pointer = name.replace('~', "~0").replace('/', "~1");
+                    let encoded = utf8_percent_encode(&pointer, NON_ALPHANUMERIC);
+                    json!({"$ref": format!("#/{section}/{encoded}")})
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if refs.is_empty() {
+        json!({"not": {}})
+    } else {
+        json!({"oneOf": refs})
+    }
+}
+
 pub(super) fn normalize_catalog(catalog: &mut Value) {
     let Some(object) = catalog.as_object_mut() else {
         return;
     };
-    let components: Vec<Value> = object
-        .get("components")
-        .and_then(Value::as_object)
-        .map(|components| {
-            components
-                .keys()
-                .map(|name| json!({"$ref": format!("#/components/{name}")}))
-                .collect()
-        })
-        .unwrap_or_default();
-    let functions: Vec<Value> = object
-        .get("functions")
-        .and_then(Value::as_object)
-        .map(|functions| {
-            functions
-                .keys()
-                .map(|name| json!({"$ref": format!("#/functions/{name}")}))
-                .collect()
-        })
-        .unwrap_or_default();
+    let (has_any_component, has_any_function) = match object.get("$defs") {
+        Some(Value::Object(defs)) => (
+            defs.contains_key("anyComponent"),
+            defs.contains_key("anyFunction"),
+        ),
+        Some(_) => return,
+        None => (false, false),
+    };
+    if has_any_component && has_any_function {
+        return;
+    }
+    let any_component = (!has_any_component).then(|| build_ref_union(object, "components"));
+    let any_function = (!has_any_function).then(|| build_ref_union(object, "functions"));
     let defs = object
         .entry("$defs".to_string())
         .or_insert_with(|| json!({}));
     if let Some(defs) = defs.as_object_mut() {
-        defs.entry("anyComponent".to_string()).or_insert_with(|| {
-            if components.is_empty() {
-                json!({"not": {}})
-            } else {
-                json!({"oneOf": components})
-            }
-        });
-        defs.entry("anyFunction".to_string()).or_insert_with(|| {
-            if functions.is_empty() {
-                json!({"not": {}})
-            } else {
-                json!({"oneOf": functions})
-            }
-        });
+        if let Some(union) = any_component {
+            defs.insert("anyComponent".to_string(), union);
+        }
+        if let Some(union) = any_function {
+            defs.insert("anyFunction".to_string(), union);
+        }
     }
 }
 
